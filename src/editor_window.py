@@ -1,0 +1,2267 @@
+import math
+import os
+import tempfile
+from dataclasses import dataclass, field
+from typing import List, Optional, Tuple
+
+from PyQt5.QtCore import Qt, QEvent, QPoint, QPointF, QRect, QRectF, QTimer
+from PyQt5.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QGuiApplication,
+    QImage,
+    QKeySequence,
+    QPainter,
+    QPainterPath,
+    QPainterPathStroker,
+    QPen,
+    QPolygonF,
+)
+from PyQt5.QtWidgets import (
+    QCheckBox,
+    QColorDialog,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFontComboBox,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ocr_ai import (
+    apply_alpha_mask_to_image,
+    compute_smart_object_mask,
+    detect_faces_local,
+    invert_cutout_against_original,
+    remove_background_freeform_polygon,
+    remove_background_snuggi,
+    remove_color_background,
+    run_ocr,
+)
+
+
+def contrast_text_color(c: QColor) -> str:
+    """Return high-contrast text color (#111827 or #FFFFFF) using YIQ perceived luminance."""
+    lum = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
+    return "#111827" if lum >= 140 else "#FFFFFF"
+
+KIND_LABELS = {
+    "pen": "펜",
+    "highlighter": "형광펜",
+    "rect": "사각형",
+    "circle": "원형",
+    "arrow": "화살표",
+    "text": "텍스트",
+    "mosaic": "모자이크",
+    "blur": "블러",
+    "image": "붙여넣은 사진",
+}
+
+
+@dataclass
+class EditorItem:
+    kind: str  # pen, highlighter, rect, circle, arrow, text, mosaic, blur, image
+    rect: QRectF = field(default_factory=QRectF)
+    points: List[QPointF] = field(default_factory=list)
+    color: QColor = field(default_factory=lambda: QColor("#EF4444"))
+    fill_color: Optional[QColor] = None
+    width: int = 3
+    opacity: int = 100
+    strength: int = 12
+    text: str = ""
+    font_family: str = "맑은 고딕"
+    font_size: int = 18
+    bold: bool = False
+    italic: bool = False
+    underline: bool = False
+    align: str = "center"  # left, center, right
+    v_align: str = "center"  # top, center, bottom
+    bg_color: Optional[QColor] = None
+    border_color: Optional[QColor] = None
+    border_width: int = 0
+    image: Optional[QImage] = None
+
+    def clone(self) -> "EditorItem":
+        return EditorItem(
+            kind=self.kind,
+            rect=QRectF(self.rect),
+            points=[QPointF(p) for p in self.points],
+            color=QColor(self.color),
+            fill_color=QColor(self.fill_color) if self.fill_color else None,
+            width=self.width,
+            opacity=self.opacity,
+            strength=self.strength,
+            text=self.text,
+            font_family=self.font_family,
+            font_size=self.font_size,
+            bold=self.bold,
+            italic=self.italic,
+            underline=self.underline,
+            align=self.align,
+            v_align=self.v_align,
+            bg_color=QColor(self.bg_color) if self.bg_color else None,
+            border_color=QColor(self.border_color) if self.border_color else None,
+            border_width=self.border_width,
+            image=self.image.copy() if self.image is not None else None,
+        )
+
+    def display_label(self, idx: int) -> str:
+        base = KIND_LABELS.get(self.kind, self.kind)
+        if self.kind == "text":
+            snippet = self.text.replace("\n", " ")[:14]
+            return f"{idx + 1}. {base}: {snippet}"
+        return f"{idx + 1}. {base}"
+
+
+def _point_to_segment_dist(p: QPointF, a: QPointF, b: QPointF) -> float:
+    dx = b.x() - a.x()
+    dy = b.y() - a.y()
+    if dx == 0 and dy == 0:
+        return math.hypot(p.x() - a.x(), p.y() - a.y())
+    t = max(0.0, min(1.0, ((p.x() - a.x()) * dx + (p.y() - a.y()) * dy) / (dx * dx + dy * dy)))
+    proj_x = a.x() + t * dx
+    proj_y = a.y() + t * dy
+    return math.hypot(p.x() - proj_x, p.y() - proj_y)
+
+
+def apply_mosaic(img: QImage, rect: QRect, block_size: int) -> QImage:
+    r = rect.intersected(img.rect())
+    if r.width() < 2 or r.height() < 2:
+        return img
+    b = max(4, block_size)
+    sub = img.copy(r)
+    small_w = max(1, r.width() // b)
+    small_h = max(1, r.height() // b)
+    pixelated = sub.scaled(small_w, small_h, Qt.IgnoreAspectRatio, Qt.FastTransformation).scaled(
+        r.width(), r.height(), Qt.IgnoreAspectRatio, Qt.FastTransformation
+    )
+    out = img.copy()
+    p = QPainter(out)
+    p.drawImage(r.topLeft(), pixelated)
+    p.end()
+    return out
+
+
+def apply_blur(img: QImage, rect: QRect, radius: int) -> QImage:
+    r = rect.intersected(img.rect())
+    if r.width() < 2 or r.height() < 2:
+        return img
+    sub = img.copy(r)
+    try:
+        import cv2
+        import numpy as np
+
+        sub_rgba = sub.convertToFormat(QImage.Format_RGBA8888)
+        ptr = sub_rgba.bits()
+        ptr.setsize(sub_rgba.byteCount())
+        arr = np.frombuffer(ptr, dtype=np.uint8).reshape((sub_rgba.height(), sub_rgba.width(), 4)).copy()
+        k = max(3, int(radius) * 2 + 1)
+        blurred = cv2.GaussianBlur(arr, (k, k), 0)
+        qblur = QImage(blurred.data, sub_rgba.width(), sub_rgba.height(), sub_rgba.bytesPerLine(), QImage.Format_RGBA8888).copy()
+    except Exception:
+        factor = max(2, radius // 2)
+        qblur = sub.scaled(max(1, r.width() // factor), max(1, r.height() // factor), Qt.IgnoreAspectRatio, Qt.SmoothTransformation).scaled(
+            r.width(), r.height(), Qt.IgnoreAspectRatio, Qt.SmoothTransformation
+        )
+
+    out = img.copy()
+    p = QPainter(out)
+    p.drawImage(r.topLeft(), qblur)
+    p.end()
+    return out
+
+
+def draw_arrow(p: QPainter, start: QPointF, end: QPointF, color: QColor, width: int):
+    pen = QPen(color, width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    p.setPen(pen)
+    p.drawLine(start, end)
+    dx = end.x() - start.x()
+    dy = end.y() - start.y()
+    angle = math.atan2(dy, dx)
+    head_len = max(12.0, width * 3.2)
+    a1 = angle + math.pi * 0.82
+    a2 = angle - math.pi * 0.82
+    p1 = QPointF(end.x() + head_len * math.cos(a1), end.y() + head_len * math.sin(a1))
+    p2 = QPointF(end.x() + head_len * math.cos(a2), end.y() + head_len * math.sin(a2))
+    p.setBrush(color)
+    p.drawPolygon(QPolygonF([end, p1, p2]))
+
+
+def render_composite(base_image: QImage, items: List[EditorItem], skip_idx: Optional[int] = None) -> QImage:
+    res = base_image.convertToFormat(QImage.Format_ARGB32).copy()
+    for idx, it in enumerate(items):
+        if skip_idx is not None and idx == skip_idx:
+            continue
+        if it.kind == "mosaic":
+            res = apply_mosaic(res, it.rect.normalized().toRect(), it.strength)
+        elif it.kind == "blur":
+            res = apply_blur(res, it.rect.normalized().toRect(), it.strength)
+        else:
+            p = QPainter(res)
+            p.setRenderHint(QPainter.Antialiasing, True)
+            p.setRenderHint(QPainter.TextAntialiasing, True)
+            p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            _draw_vector_item(p, it)
+            p.end()
+    return res
+
+
+def _draw_vector_item(p: QPainter, it: EditorItem):
+    p.save()
+    try:
+        if it.kind == "pen":
+            if len(it.points) >= 2:
+                p.setBrush(Qt.NoBrush)
+                p.setPen(QPen(it.color, it.width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                path = QPainterPath()
+                path.moveTo(it.points[0])
+                for pt in it.points[1:]:
+                    path.lineTo(pt)
+                p.drawPath(path)
+        elif it.kind == "highlighter":
+            if len(it.points) >= 2:
+                p.setBrush(Qt.NoBrush)
+                c = QColor(it.color)
+                c.setAlpha(int(255 * (it.opacity / 100.0)))
+                p.setPen(QPen(c, it.width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                path = QPainterPath()
+                path.moveTo(it.points[0])
+                for pt in it.points[1:]:
+                    path.lineTo(pt)
+                p.drawPath(path)
+        elif it.kind == "rect":
+            r = it.rect.normalized()
+            p.setPen(QPen(it.color, it.width))
+            p.setBrush(it.fill_color if it.fill_color else Qt.NoBrush)
+            p.drawRect(r)
+        elif it.kind == "circle":
+            r = it.rect.normalized()
+            p.setPen(QPen(it.color, it.width))
+            p.setBrush(it.fill_color if it.fill_color else Qt.NoBrush)
+            p.drawEllipse(r)
+        elif it.kind == "arrow":
+            if len(it.points) >= 2:
+                draw_arrow(p, it.points[0], it.points[1], it.color, it.width)
+        elif it.kind == "text":
+            r = it.rect.normalized()
+            if it.bg_color:
+                p.fillRect(r, it.bg_color)
+            if it.border_color and it.border_width > 0:
+                bw = float(it.border_width)
+                br = r.adjusted(bw / 2.0, bw / 2.0, -bw / 2.0, -bw / 2.0)
+                p.setPen(QPen(it.border_color, bw, Qt.SolidLine, Qt.SquareCap, Qt.MiterJoin))
+                p.setBrush(Qt.NoBrush)
+                p.drawRect(br)
+            font = QFont(it.font_family, it.font_size)
+            font.setBold(it.bold)
+            font.setItalic(it.italic)
+            font.setUnderline(it.underline)
+            font.setStyleStrategy(QFont.PreferAntialias | QFont.ForceOutline)
+            font.setHintingPreference(QFont.PreferFullHinting)
+            p.setRenderHint(QPainter.TextAntialiasing, True)
+            p.setFont(font)
+            p.setPen(it.color)
+            h_map = {"left": Qt.AlignLeft, "center": Qt.AlignHCenter, "right": Qt.AlignRight}
+            v_map = {"top": Qt.AlignTop, "center": Qt.AlignVCenter, "bottom": Qt.AlignBottom}
+            h_align = h_map.get(it.align, Qt.AlignHCenter)
+            v_align = v_map.get(it.v_align, Qt.AlignVCenter)
+            pad_x = max(6.0, float(it.border_width) + 6.0)
+            pad_y = max(4.0, float(it.border_width) + 4.0)
+            inner = r.adjusted(pad_x, pad_y, -pad_x, -pad_y)
+            p.drawText(inner, h_align | v_align | Qt.TextWordWrap, it.text)
+        elif it.kind == "image" and it.image is not None:
+            r = it.rect.normalized()
+            p.drawImage(r, it.image)
+    finally:
+        p.restore()
+
+
+class InlineTextEditor(QWidget):
+    """
+    Popup-free inline text editor:
+    - Places [글자 입력] directly at the exact clicked mouse position on the canvas.
+    - Places the formatting option bar on the viewport host (never clipped by small captures),
+      automatically adapting to 1-row or 2-row layout and auto-positioning ABOVE or BELOW the text box.
+    """
+
+    def __init__(self, parent_canvas: "EditorCanvas", img_pos: QPointF, item: Optional[EditorItem], edit_idx: Optional[int], on_commit, on_cancel):
+        super().__init__(parent_canvas)
+        self.canvas = parent_canvas
+        self.host = parent_canvas.parentWidget() if parent_canvas.parentWidget() is not None else parent_canvas
+        self.img_pos = QPointF(img_pos)
+        self.edit_idx = edit_idx
+        self.on_commit = on_commit
+        self.on_cancel = on_cancel
+
+        self.font_family = item.font_family if item else parent_canvas.last_text_font
+        self.font_size = item.font_size if item else parent_canvas.last_text_size
+        self.bold = item.bold if item else parent_canvas.last_text_bold
+        self.italic = item.italic if item else parent_canvas.last_text_italic
+        self.underline = item.underline if item else parent_canvas.last_text_underline
+        self.align = item.align if item else parent_canvas.last_text_align
+        self.v_align = item.v_align if item else parent_canvas.last_text_v_align
+        self.text_color = QColor(item.color) if item else QColor(parent_canvas.last_text_color)
+        self.bg_color = QColor(item.bg_color) if (item and item.bg_color) else (QColor(parent_canvas.last_text_bg_color) if (not item and parent_canvas.last_text_bg_color) else None)
+        self.border_color = QColor(item.border_color) if (item and item.border_color) else (QColor(parent_canvas.last_text_border_color) if (not item and parent_canvas.last_text_border_color) else None)
+        self.border_width = item.border_width if item else parent_canvas.last_text_border_width
+
+        # Standalone floating toolbar mounted on viewport host (compact 2-row so every option is crisp & unclipped)
+        self.toolbar = QWidget(self.host)
+        self.toolbar.setStyleSheet(
+            """
+            QWidget {
+                background-color: rgba(15, 23, 42, 245);
+                border: 1px solid #38BDF8;
+                border-radius: 7px;
+                color: #F8FAFC;
+            }
+            QPushButton, QComboBox, QSpinBox {
+                background-color: #1E293B; color: #F8FAFC;
+                border: 1px solid #475569; border-radius: 4px;
+                padding: 2px 6px; font-size: 11px;
+            }
+            QPushButton:checked { background-color: #0284C7; border-color: #38BDF8; font-weight: bold; }
+            """
+        )
+
+        use_two_rows = True  # Compact 2 rows: Row1=Font/Size/Style/Align, Row2=Colors/Border/OK
+        tb_root = QVBoxLayout(self.toolbar)
+        tb_root.setContentsMargins(7, 5, 7, 5)
+        tb_root.setSpacing(4)
+        row1 = QHBoxLayout()
+        row1.setSpacing(3)
+        row2 = QHBoxLayout()
+        row2.setSpacing(4)
+
+        self.font_cb = QFontComboBox()
+        self.font_cb.setMaximumWidth(115)
+        self.font_cb.setCurrentFont(QFont(self.font_family))
+        self.font_cb.currentFontChanged.connect(self._apply_style)
+        row1.addWidget(self.font_cb)
+
+        self.size_spin = QSpinBox()
+        self.size_spin.setRange(8, 100)
+        self.size_spin.setValue(self.font_size)
+        self.size_spin.valueChanged.connect(self._apply_style)
+        row1.addWidget(self.size_spin)
+
+        self.b_btn = QPushButton("B")
+        self.b_btn.setCheckable(True)
+        self.b_btn.setChecked(self.bold)
+        self.b_btn.setFixedWidth(24)
+        self.b_btn.toggled.connect(self._apply_style)
+        row1.addWidget(self.b_btn)
+
+        self.i_btn = QPushButton("I")
+        self.i_btn.setCheckable(True)
+        self.i_btn.setChecked(self.italic)
+        self.i_btn.setFixedWidth(24)
+        self.i_btn.toggled.connect(self._apply_style)
+        row1.addWidget(self.i_btn)
+
+        self.u_btn = QPushButton("U")
+        self.u_btn.setCheckable(True)
+        self.u_btn.setChecked(self.underline)
+        self.u_btn.setFixedWidth(24)
+        self.u_btn.toggled.connect(self._apply_style)
+        row1.addWidget(self.u_btn)
+
+        self.align_btns = {}
+        for ak, albl in (("left", "좌"), ("center", "중"), ("right", "우")):
+            ab = QPushButton(albl)
+            ab.setCheckable(True)
+            ab.setChecked(self.align == ak)
+            ab.setFixedWidth(24)
+            ab.clicked.connect(lambda _, k=ak: self._set_align(k))
+            row1.addWidget(ab)
+            self.align_btns[ak] = ab
+
+        self.valign_btns = {}
+        for vk, vlbl in (("top", "상"), ("center", "세로중"), ("bottom", "하")):
+            vb = QPushButton(vlbl)
+            vb.setCheckable(True)
+            vb.setChecked(self.v_align == vk)
+            vb.setFixedWidth(42 if vk == "center" else 24)
+            vb.clicked.connect(lambda _, k=vk: self._set_v_align(k))
+            row1.addWidget(vb)
+            self.valign_btns[vk] = vb
+
+        self.tc_btn = QPushButton("글자색")
+        self.tc_btn.clicked.connect(self._pick_tc)
+        row2.addWidget(self.tc_btn)
+
+        self.bg_btn = QPushButton("배경색")
+        self.bg_btn.clicked.connect(self._pick_bg)
+        row2.addWidget(self.bg_btn)
+
+        no_bg_btn = QPushButton("배경투명")
+        no_bg_btn.clicked.connect(self._clear_bg)
+        row2.addWidget(no_bg_btn)
+
+        self.bd_btn = QPushButton("테두리색")
+        self.bd_btn.clicked.connect(self._pick_border)
+        row2.addWidget(self.bd_btn)
+
+        self.bd_spin = QSpinBox()
+        self.bd_spin.setRange(0, 12)
+        self.bd_spin.setValue(self.border_width)
+        self.bd_spin.setPrefix("선 ")
+        self.bd_spin.valueChanged.connect(self._on_border_w_changed)
+        row2.addWidget(self.bd_spin)
+
+        ok_btn = QPushButton("✓ 완료")
+        ok_btn.setStyleSheet("background-color: #059669; border-color: #10B981; font-weight: bold;")
+        ok_btn.clicked.connect(self.commit)
+        row2.addWidget(ok_btn)
+
+        tb_root.addLayout(row1)
+        row2.addStretch()
+        tb_root.addLayout(row2)
+        self.toolbar.adjustSize()
+        self.toolbar.setFixedSize(self.toolbar.sizeHint())
+
+        # Inline text input box placed directly at the mouse click point
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        self.text_edit = QTextEdit()
+        self.text_edit.setPlainText(item.text if item else "")
+        self.text_edit.setPlaceholderText("글자 입력")
+        self.text_edit.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.text_edit.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.text_edit.setLineWrapMode(QTextEdit.NoWrap)
+        self.text_edit.textChanged.connect(self._auto_resize)
+        self.text_edit.installEventFilter(self)
+        lay.addWidget(self.text_edit)
+
+        self._apply_style()
+        self._position_on_canvas()
+        self.show()
+        self.toolbar.show()
+        self.toolbar.raise_()
+        self.text_edit.setFocus()
+
+    def cleanup(self):
+        if self.toolbar is not None:
+            self.toolbar.hide()
+            self.toolbar.deleteLater()
+            self.toolbar = None
+        self.hide()
+        self.deleteLater()
+
+    def _pick_tc(self):
+        c = QColorDialog.getColor(self.text_color, self, "글자색 선택")
+        if c.isValid():
+            self.text_color = c
+            self.canvas.last_text_color = QColor(c)
+            self._apply_style()
+        self.text_edit.setFocus()
+
+    def _pick_bg(self):
+        c = QColorDialog.getColor(self.bg_color or QColor("#FFFFFF"), self, "배경색 선택")
+        if c.isValid():
+            self.bg_color = c
+            self.canvas.last_text_bg_color = QColor(c)
+            self._apply_style()
+        self.text_edit.setFocus()
+
+    def _clear_bg(self):
+        self.bg_color = None
+        self.canvas.last_text_bg_color = None
+        self._apply_style()
+        self.text_edit.setFocus()
+
+    def _set_align(self, ak: str):
+        self.align = ak
+        for k, b in self.align_btns.items():
+            b.setChecked(k == ak)
+        self._apply_style()
+        self.text_edit.setFocus()
+
+    def _set_v_align(self, vk: str):
+        self.v_align = vk
+        for k, b in self.valign_btns.items():
+            b.setChecked(k == vk)
+        self._apply_style()
+        self.text_edit.setFocus()
+
+    def _pick_border(self):
+        c = QColorDialog.getColor(self.border_color or QColor("#111827"), self, "테두리 색상 선택")
+        if c.isValid():
+            self.border_color = c
+            self.canvas.last_text_border_color = QColor(c)
+            if self.border_width == 0:
+                self.border_width = 2
+                self.bd_spin.blockSignals(True)
+                self.bd_spin.setValue(2)
+                self.bd_spin.blockSignals(False)
+            self._apply_style()
+        self.text_edit.setFocus()
+
+    def _on_border_w_changed(self, val: int):
+        self.border_width = val
+        if val > 0 and self.border_color is None:
+            self.border_color = QColor("#111827")
+            self.canvas.last_text_border_color = QColor("#111827")
+        self.canvas.last_text_border_width = val
+        self._apply_style()
+
+    def _apply_style(self):
+        self.font_family = self.font_cb.currentFont().family()
+        self.font_size = self.size_spin.value()
+        self.bold = self.b_btn.isChecked()
+        self.italic = self.i_btn.isChecked()
+        self.underline = self.u_btn.isChecked()
+
+        self.canvas.last_text_font = self.font_family
+        self.canvas.last_text_size = self.font_size
+        self.canvas.last_text_bold = self.bold
+        self.canvas.last_text_italic = self.italic
+        self.canvas.last_text_underline = self.underline
+        self.canvas.last_text_align = self.align
+        self.canvas.last_text_v_align = self.v_align
+        self.canvas.last_text_color = QColor(self.text_color)
+        self.canvas.last_text_bg_color = QColor(self.bg_color) if self.bg_color else None
+        self.canvas.last_text_border_color = QColor(self.border_color) if self.border_color else None
+        self.canvas.last_text_border_width = self.border_width
+
+        fg_on_tc = contrast_text_color(self.text_color)
+        self.tc_btn.setStyleSheet(
+            f"background-color: {self.text_color.name()}; color: {fg_on_tc}; border: 1px solid #94A3B8; font-weight: bold;"
+        )
+        if self.bg_color:
+            fg_on_bg = contrast_text_color(self.bg_color)
+            self.bg_btn.setStyleSheet(
+                f"background-color: {self.bg_color.name()}; color: {fg_on_bg}; border: 1px solid #94A3B8; font-weight: bold;"
+            )
+        else:
+            self.bg_btn.setStyleSheet("background-color: #1E293B; color: #F8FAFC; border: 1px solid #475569;")
+
+        if self.border_color and self.border_width > 0:
+            fg_on_bd = contrast_text_color(self.border_color)
+            self.bd_btn.setStyleSheet(
+                f"background-color: {self.border_color.name()}; color: {fg_on_bd}; border: 1px solid #94A3B8; font-weight: bold;"
+            )
+        else:
+            self.bd_btn.setStyleSheet("background-color: #1E293B; color: #F8FAFC; border: 1px solid #475569;")
+
+        display_pt = max(8, int(round(self.font_size * self.canvas.zoom)))
+        f = QFont(self.font_family, display_pt)
+        f.setBold(self.bold)
+        f.setItalic(self.italic)
+        f.setUnderline(self.underline)
+        f.setStyleStrategy(QFont.PreferAntialias | QFont.ForceOutline)
+        self.text_edit.setFont(f)
+
+        qt_align = {"left": Qt.AlignLeft, "center": Qt.AlignHCenter, "right": Qt.AlignRight}.get(self.align, Qt.AlignHCenter)
+        cur = self.text_edit.textCursor()
+        cur.select(cur.Document)
+        bf = cur.blockFormat()
+        bf.setAlignment(qt_align)
+        cur.setBlockFormat(bf)
+        self.text_edit.setAlignment(qt_align)
+
+        bg_css = self.bg_color.name() if self.bg_color else "rgba(255, 255, 255, 190)"
+        if self.border_color and self.border_width > 0:
+            bw_disp = max(1, int(round(self.border_width * self.canvas.zoom)))
+            border_css = f"{bw_disp}px solid {self.border_color.name()}"
+        else:
+            border_css = "1.5px solid #38BDF8"
+        self.text_edit.setStyleSheet(
+            f"QTextEdit {{ background-color: {bg_css}; color: {self.text_color.name()}; "
+            f"border: {border_css}; border-radius: 3px; padding: 2px; }}"
+        )
+        self._auto_resize()
+
+    def _auto_resize(self):
+        txt = self.text_edit.toPlainText()
+        lines = txt.split("\n") if txt else [""]
+        fm = QFontMetrics(self.text_edit.font())
+        max_line_w = max((fm.horizontalAdvance(line) for line in lines), default=0)
+        edit_w = max(120, min(620, max_line_w + 28))
+        edit_h = max(34, len(lines) * fm.lineSpacing() + 14)
+        self.text_edit.setFixedSize(edit_w, edit_h)
+        self.setFixedSize(edit_w, edit_h)
+        self._position_toolbar()
+
+    def _position_on_canvas(self):
+        self._auto_resize()
+        # Pin text box directly where the user clicked on the canvas!
+        cx = int(round(self.img_pos.x() * self.canvas.zoom))
+        cy = int(round(self.img_pos.y() * self.canvas.zoom))
+        cx = max(2, min(cx, max(2, self.canvas.width() - self.width() - 2)))
+        cy = max(2, min(cy, max(2, self.canvas.height() - self.height() - 2)))
+        self.move(cx, cy)
+        self._position_toolbar()
+
+    def _position_toolbar(self):
+        if self.toolbar is None:
+            return
+        top_left_in_host = self.canvas.mapTo(self.host, self.pos())
+        tb_w = self.toolbar.width()
+        tb_h = self.toolbar.height()
+
+        # Auto ABOVE or BELOW depending on vertical room!
+        if top_left_in_host.y() >= tb_h + 8:
+            ty = top_left_in_host.y() - tb_h - 6
+        else:
+            ty = top_left_in_host.y() + self.height() + 6
+        ty = max(4, min(ty, max(4, self.host.height() - tb_h - 4)))
+
+        # Clamp horizontally inside host so option bar is NEVER clipped!
+        tx = max(4, min(top_left_in_host.x(), max(4, self.host.width() - tb_w - 4)))
+        self.toolbar.move(tx, ty)
+        self.toolbar.raise_()
+
+    def eventFilter(self, obj, event):
+        if obj is self.text_edit and event.type() == QEvent.KeyPress:
+            if event.key() == Qt.Key_Escape:
+                self.on_cancel()
+                return True
+            if event.key() in (Qt.Key_Return, Qt.Key_Enter) and (event.modifiers() & Qt.ControlModifier):
+                self.commit()
+                return True
+        return super().eventFilter(obj, event)
+
+    def commit(self):
+        txt = self.text_edit.toPlainText()
+        if not txt.strip():
+            self.on_cancel()
+            return
+        self.on_commit(
+            self.edit_idx,
+            self.img_pos,
+            txt,
+            self.font_family,
+            self.font_size,
+            self.bold,
+            self.italic,
+            self.underline,
+            self.align,
+            self.v_align,
+            QColor(self.text_color),
+            QColor(self.bg_color) if self.bg_color else None,
+            QColor(self.border_color) if (self.border_color and self.border_width > 0) else None,
+            self.border_width if self.border_color else 0,
+        )
+
+
+class EditorCanvas(QWidget):
+    def __init__(self, image: QImage, on_change, on_ocr_region, on_zoom_wheel, parent=None, on_status_message=None, on_width_wheel=None):
+        super().__init__(parent)
+        self.base_image = image.convertToFormat(QImage.Format_ARGB32)
+        self._pre_snuggi_image: Optional[QImage] = self.base_image.copy()
+        self._ai_prob_cache = None
+        self.items: List[EditorItem] = []
+        self.undo_stack: List[Tuple[QImage, List[EditorItem]]] = []
+        self.redo_stack: List[Tuple[QImage, List[EditorItem]]] = []
+        self.on_change = on_change
+        self.on_ocr_region = on_ocr_region
+        self.on_zoom_wheel = on_zoom_wheel
+        self.on_status_message = on_status_message
+        self.on_width_wheel = on_width_wheel
+
+        self.tool = "pen"
+        self.color = QColor("#EF4444")
+        self.highlighter_color = QColor("#FACC15")
+        self.pen_width = 3
+        self.highlighter_width = 20
+        self.highlighter_opacity = 35
+        self.snuggi_brush_size = 20
+        self.mosaic_strength = 12
+        self.blur_strength = 10
+        self.fill_shapes = False
+        self.shape_fill_color = QColor("#EF4444")
+        self.shape_fill_opacity = 100  # 10..100%
+        self.last_text_color = QColor("#111827")
+        self.last_text_bg_color: Optional[QColor] = None
+        self.last_text_border_color: Optional[QColor] = None
+        self.last_text_border_width = 0
+        self.last_text_font = "맑은 고딕"
+        self.last_text_size = 18
+        self.last_text_bold = False
+        self.last_text_italic = False
+        self.last_text_underline = False
+        self.last_text_align = "center"
+        self.last_text_v_align = "center"
+        self.crop_ratio = None
+        self.zoom = 1.0
+
+        self.selected_idx: Optional[int] = None
+        self.editing_text_idx: Optional[int] = None
+        self.inline_editor: Optional[InlineTextEditor] = None
+        self.clipboard_item: Optional[EditorItem] = None
+        self.active_item: Optional[EditorItem] = None
+        self.crop_rect: Optional[QRectF] = None
+        self.snuggi_rect: Optional[QRectF] = None
+        self.snuggi_poly: List[QPointF] = []
+        self.smart_pos_strokes: List[List[QPointF]] = []
+        self.smart_neg_strokes: List[List[QPointF]] = []
+        self.smart_mask = None
+        self.smart_contours: List[QPolygonF] = []
+        self.smart_preview_overlay: Optional[QImage] = None
+        self.smart_inverted: bool = False
+        self._active_smart_stroke = None
+        self._brush_hover_pos: Optional[QPointF] = None
+        self._brush_last_pos: Optional[QPointF] = None
+        self.ocr_rect: Optional[QRectF] = None
+        self.dragging_mode: Optional[str] = None
+        self.drag_start = QPointF()
+        self.orig_rect = QRectF()
+        self.orig_points: List[QPointF] = []
+
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAcceptDrops(True)
+        self._update_widget_size()
+
+    def _update_widget_size(self):
+        self.setFixedSize(
+            max(100, int(round(self.base_image.width() * self.zoom))),
+            max(100, int(round(self.base_image.height() * self.zoom))),
+        )
+        if self.inline_editor is not None:
+            self.inline_editor._apply_style()
+            self.inline_editor._position_on_canvas()
+
+    def set_zoom(self, new_zoom: float):
+        self.zoom = max(0.1, min(8.0, new_zoom))
+        self._update_widget_size()
+        self.update()
+        self.on_change()
+
+    def push_undo(self):
+        snap_items = [it.clone() for it in self.items]
+        self.undo_stack.append((self.base_image.copy(), snap_items))
+        self.redo_stack.clear()
+
+    def undo(self):
+        self.close_inline_editor(commit=False)
+        if not self.undo_stack:
+            return
+        self.redo_stack.append((self.base_image.copy(), [it.clone() for it in self.items]))
+        img, items = self.undo_stack.pop()
+        self.base_image = img
+        self.items = items
+        self.selected_idx = None
+        self._update_widget_size()
+        self.update()
+        self.on_change()
+
+    def redo(self):
+        self.close_inline_editor(commit=False)
+        if not self.redo_stack:
+            return
+        self.undo_stack.append((self.base_image.copy(), [it.clone() for it in self.items]))
+        img, items = self.redo_stack.pop()
+        self.base_image = img
+        self.items = items
+        self.selected_idx = None
+        self._update_widget_size()
+        self.update()
+        self.on_change()
+
+    def to_img_pos(self, pos: QPointF) -> QPointF:
+        return QPointF(pos.x() / self.zoom, pos.y() / self.zoom)
+
+    def _item_bounds(self, it: EditorItem) -> QRectF:
+        if it.kind in ("rect", "circle", "text", "mosaic", "blur", "image"):
+            return it.rect.normalized()
+        if it.points:
+            xs = [pt.x() for pt in it.points]
+            ys = [pt.y() for pt in it.points]
+            pad = max(8, it.width)
+            return QRectF(min(xs) - pad, min(ys) - pad, max(xs) - min(xs) + pad * 2, max(ys) - min(ys) + pad * 2)
+        return QRectF()
+
+    def _hit_test(self, pt: QPointF) -> Optional[int]:
+        for i in range(len(self.items) - 1, -1, -1):
+            it = self.items[i]
+            if it.kind in ("pen", "highlighter", "arrow"):
+                tol = max(10.0, it.width * 0.8 + 6.0)
+                for j in range(len(it.points) - 1):
+                    if _point_to_segment_dist(pt, it.points[j], it.points[j + 1]) <= tol:
+                        return i
+            else:
+                b = self._item_bounds(it).adjusted(-6, -6, 6, 6)
+                if b.contains(pt):
+                    return i
+        return None
+
+    def open_inline_text(self, img_pos: QPointF, edit_idx: Optional[int] = None):
+        self.close_inline_editor(commit=True)
+        item = self.items[edit_idx] if (edit_idx is not None and 0 <= edit_idx < len(self.items)) else None
+        self.editing_text_idx = edit_idx
+        self.selected_idx = None
+        self.inline_editor = InlineTextEditor(
+            self,
+            item.rect.topLeft() if item else img_pos,
+            item,
+            edit_idx,
+            self._commit_inline_text,
+            self._cancel_inline_text,
+        )
+        self.update()
+
+    def _commit_inline_text(
+        self,
+        edit_idx,
+        img_pos,
+        txt,
+        font_family,
+        font_size,
+        bold,
+        italic,
+        underline,
+        align,
+        v_align,
+        color,
+        bg_color,
+        border_color,
+        border_width,
+    ):
+        self.push_undo()
+        if edit_idx is not None and 0 <= edit_idx < len(self.items):
+            it = self.items[edit_idx]
+            it.text = txt
+            it.font_family = font_family
+            it.font_size = font_size
+            it.bold = bold
+            it.italic = italic
+            it.underline = underline
+            it.align = align
+            it.v_align = v_align
+            it.color = color
+            it.bg_color = bg_color
+            it.border_color = border_color
+            it.border_width = border_width
+            self._auto_size_text_rect(it)
+        else:
+            it = EditorItem(
+                kind="text",
+                rect=QRectF(img_pos.x(), img_pos.y(), 120, 40),
+                color=color,
+                text=txt,
+                font_family=font_family,
+                font_size=font_size,
+                bold=bold,
+                italic=italic,
+                underline=underline,
+                align=align,
+                v_align=v_align,
+                bg_color=bg_color,
+                border_color=border_color,
+                border_width=border_width,
+            )
+            self._auto_size_text_rect(it)
+            self.items.append(it)
+        self._destroy_inline_editor()
+        self.selected_idx = None
+        self.update()
+        self.on_change()
+
+    def _cancel_inline_text(self):
+        self._destroy_inline_editor()
+        self.update()
+
+    def _destroy_inline_editor(self):
+        if self.inline_editor is not None:
+            self.inline_editor.cleanup()
+            self.inline_editor = None
+        self.editing_text_idx = None
+
+    def close_inline_editor(self, commit: bool = True):
+        if self.inline_editor is not None:
+            if commit:
+                self.inline_editor.commit()
+            else:
+                self._destroy_inline_editor()
+
+    def edit_text_item(self, idx: int):
+        if 0 <= idx < len(self.items) and self.items[idx].kind == "text":
+            self.open_inline_text(self.items[idx].rect.topLeft(), edit_idx=idx)
+
+    def _auto_size_text_rect(self, it: EditorItem):
+        font = QFont(it.font_family, it.font_size)
+        font.setBold(it.bold)
+        font.setItalic(it.italic)
+        fm = QFontMetrics(font)
+        rect = fm.boundingRect(QRect(0, 0, 1200, 1200), Qt.TextWordWrap, it.text or "Text")
+        pad_x = max(6, it.border_width + 6)
+        pad_y = max(4, it.border_width + 4)
+        it.rect.setWidth(max(44, rect.width() + pad_x * 2 + 8))
+        it.rect.setHeight(max(28, rect.height() + pad_y * 2 + 6))
+
+    def add_pasted_image(self, qimg: QImage, drop_pos: Optional[QPointF] = None):
+        if qimg.isNull():
+            return
+        self.close_inline_editor(commit=True)
+        self.push_undo()
+        img = qimg.convertToFormat(QImage.Format_ARGB32)
+        max_w = max(80, int(self.base_image.width() * 0.6))
+        max_h = max(80, int(self.base_image.height() * 0.6))
+        if img.width() > max_w or img.height() > max_h:
+            scaled = img.scaled(max_w, max_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            w, h = scaled.width(), scaled.height()
+        else:
+            w, h = img.width(), img.height()
+        if drop_pos is not None:
+            x = max(0, min(int(drop_pos.x() - w / 2), max(0, self.base_image.width() - w)))
+            y = max(0, min(int(drop_pos.y() - h / 2), max(0, self.base_image.height() - h)))
+        else:
+            x = max(0, (self.base_image.width() - w) // 2)
+            y = max(0, (self.base_image.height() - h) // 2)
+        it = EditorItem(kind="image", rect=QRectF(x, y, w, h), image=img)
+        self.items.append(it)
+        self.selected_idx = len(self.items) - 1
+        self.tool = "select"
+        self.update()
+        self.on_change()
+
+    def dragEnterEvent(self, event):
+        md = event.mimeData()
+        if md.hasUrls() or md.hasImage():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        md = event.mimeData()
+        img_pos = self.to_img_pos(event.pos())
+        if md.hasUrls():
+            for url in md.urls():
+                local = url.toLocalFile()
+                if local and os.path.isfile(local):
+                    qimg = QImage(local)
+                    if not qimg.isNull():
+                        self.add_pasted_image(qimg, drop_pos=img_pos)
+                        img_pos = QPointF(img_pos.x() + 24, img_pos.y() + 24)
+            event.acceptProposedAction()
+        elif md.hasImage():
+            qimg = QImage(md.imageData())
+            if not qimg.isNull():
+                self.add_pasted_image(qimg, drop_pos=img_pos)
+                event.acceptProposedAction()
+
+    def delete_selected(self):
+        if self.selected_idx is not None and 0 <= self.selected_idx < len(self.items):
+            self.push_undo()
+            self.items.pop(self.selected_idx)
+            self.selected_idx = None
+            self.update()
+            self.on_change()
+
+    def copy_selected(self):
+        if self.selected_idx is not None and 0 <= self.selected_idx < len(self.items):
+            self.clipboard_item = self.items[self.selected_idx].clone()
+
+    def paste_selected_item(self):
+        if self.clipboard_item is not None:
+            self.push_undo()
+            it = self.clipboard_item.clone()
+            it.rect.translate(20, 20)
+            it.points = [QPointF(p.x() + 20, p.y() + 20) for p in it.points]
+            self.items.append(it)
+            self.selected_idx = len(self.items) - 1
+            self.update()
+            self.on_change()
+
+    def apply_crop(self) -> bool:
+        if not self.crop_rect:
+            return False
+        self.close_inline_editor(commit=True)
+        r = self.crop_rect.normalized().toRect().intersected(self.base_image.rect())
+        if r.width() < 10 or r.height() < 10:
+            self.crop_rect = None
+            self.update()
+            return False
+        self.push_undo()
+        flattened = render_composite(self.base_image, self.items)
+        self.base_image = flattened.copy(r)
+        self._pre_snuggi_image = self.base_image.copy()
+        self._ai_prob_cache = None
+        self.clear_smart_selection()
+        self.items.clear()
+        self.selected_idx = None
+        self.crop_rect = None
+        self._update_widget_size()
+        self.update()
+        self.on_change()
+        return True
+
+    def cancel_crop(self):
+        self.crop_rect = None
+        self.snuggi_rect = None
+        self.snuggi_poly = []
+        self.ocr_rect = None
+        self.clear_smart_selection()
+        self.update()
+
+    def clear_smart_selection(self):
+        self.smart_pos_strokes = []
+        self.smart_neg_strokes = []
+        self.smart_mask = None
+        self.smart_contours = []
+        self.smart_preview_overlay = None
+        self.smart_inverted = False
+        self._active_smart_stroke = None
+        self.update()
+
+    def _rebuild_smart_preview_overlay(self):
+        if self.smart_mask is None:
+            self.smart_preview_overlay = None
+            return
+        try:
+            import numpy as np
+
+            h, w = self.smart_mask.shape[:2]
+            overlay = np.zeros((h, w, 4), dtype=np.uint8)
+            excluded = (self.smart_mask >= 120) if self.smart_inverted else (self.smart_mask < 120)
+            # Dim excluded region with translucent dark slate so the kept region pops clearly
+            overlay[excluded] = (15, 23, 42, 138)
+            qov = QImage(overlay.data, w, h, w * 4, QImage.Format_RGBA8888).copy()
+            self.smart_preview_overlay = qov.convertToFormat(QImage.Format_ARGB32)
+        except Exception:
+            self.smart_preview_overlay = None
+
+    def _recompute_smart_mask(self):
+        self._ensure_pre_snuggi_backup()
+        src = self._pre_snuggi_image if (self._pre_snuggi_image is not None and self._pre_snuggi_image.size() == self.base_image.size()) else self.base_image
+        pos_pts = [[(pt.x(), pt.y()) for pt in st] for st in self.smart_pos_strokes]
+        neg_pts = [[(pt.x(), pt.y()) for pt in st] for st in self.smart_neg_strokes]
+        ok, alpha_u8, polys, ai_prob, msg = compute_smart_object_mask(src, pos_pts, neg_pts, ai_prob_cache=self._ai_prob_cache)
+        self._ai_prob_cache = ai_prob
+        if ok and alpha_u8 is not None:
+            self.smart_mask = alpha_u8
+            self.smart_contours = [QPolygonF([QPointF(x, y) for x, y in poly]) for poly in polys]
+            self._rebuild_smart_preview_overlay()
+            self.update()
+            if self.on_status_message:
+                self.on_status_message(f"✨ {msg}")
+        else:
+            if self.on_status_message:
+                self.on_status_message(msg)
+            self.update()
+
+    def toggle_smart_invert(self) -> Tuple[bool, str]:
+        """Invert live smart preview OR invert already-applied cutout against original background."""
+        if self.smart_mask is not None:
+            self.smart_inverted = not self.smart_inverted
+            self._rebuild_smart_preview_overlay()
+            self.update()
+            msg = (
+                "🔄 반전 미리보기: 배경을 살리고 선택한 객체를 제거합니다 (배경 제거 버튼/Enter로 적용)"
+                if self.smart_inverted
+                else "🔄 정방향 미리보기: 선택한 인물/물건만 남기고 배경을 제거합니다"
+            )
+            if self.on_status_message:
+                self.on_status_message(msg)
+            return True, msg
+        return self.invert_current_cutout()
+
+    def apply_smart_mask(self, invert: Optional[bool] = None) -> Tuple[bool, str]:
+        if self.smart_mask is None:
+            return False, "먼저 인물이나 물건을 클릭해서 테두리를 인식해 주세요."
+        self.close_inline_editor(commit=True)
+        self._ensure_pre_snuggi_backup()
+        src = self._pre_snuggi_image if (self._pre_snuggi_image is not None and self._pre_snuggi_image.size() == self.base_image.size()) else self.base_image
+        eff_inv = self.smart_inverted if invert is None else invert
+        out_img = apply_alpha_mask_to_image(src, self.smart_mask, invert=eff_inv)
+        self.push_undo()
+        self.base_image = out_img
+        self.clear_smart_selection()
+        self.update()
+        self.on_change()
+        msg = "✓ 선택한 객체를 제거하고 배경을 살렸습니다! (되돌리기: Ctrl+Z)" if eff_inv else "✓ 스마트 누끼(배경 제거) 완료! (반전/더 제거/더 추가 가능)"
+        if self.on_status_message:
+            self.on_status_message(msg)
+        return True, msg
+
+    def invert_current_cutout(self) -> Tuple[bool, str]:
+        """Flip transparent <-> opaque against original image so background comes back alive!"""
+        self.close_inline_editor(commit=True)
+        if self._pre_snuggi_image is None:
+            return False, "원본 배경 이미지가 없습니다."
+        ok, inv_img, msg = invert_cutout_against_original(self.base_image, self._pre_snuggi_image)
+        if ok:
+            self.push_undo()
+            self.base_image = inv_img
+            self.update()
+            self.on_change()
+            if self.on_status_message:
+                self.on_status_message(f"🔄 {msg}")
+        return ok, msg
+
+    def restore_original_background(self) -> Tuple[bool, str]:
+        """Restore full original pre-cutout image (배경 전체 다시 살리기)."""
+        self.close_inline_editor(commit=True)
+        if self._pre_snuggi_image is None:
+            return False, "복원할 원본 배경이 없습니다."
+        self.push_undo()
+        self.base_image = self._pre_snuggi_image.copy()
+        self.clear_smart_selection()
+        self.update()
+        self.on_change()
+        msg = "↩ 원본 배경을 모두 다시 살렸습니다!"
+        if self.on_status_message:
+            self.on_status_message(msg)
+        return True, msg
+
+    def _ensure_pre_snuggi_backup(self):
+        if self._pre_snuggi_image is None or self._pre_snuggi_image.size() != self.base_image.size():
+            self._pre_snuggi_image = self.base_image.copy()
+
+    def run_snuggi(self, roi: Optional[QRect] = None, keep_largest_only: bool = False) -> Tuple[bool, str]:
+        self.close_inline_editor(commit=True)
+        self._ensure_pre_snuggi_backup()
+        ok, cut_img, msg = remove_background_snuggi(self.base_image, roi=roi, keep_largest_only=keep_largest_only)
+        if ok:
+            self.push_undo()
+            self.base_image = cut_img
+            self.snuggi_rect = None
+            self.update()
+            self.on_change()
+            if self.on_status_message:
+                self.on_status_message(f"✓ {msg}")
+        return ok, msg
+
+    def run_freeform_snuggi(self, points: List[QPointF]) -> Tuple[bool, str]:
+        self.close_inline_editor(commit=True)
+        self._ensure_pre_snuggi_backup()
+        pts = [(pt.x(), pt.y()) for pt in points]
+        ok, cut_img, msg = remove_background_freeform_polygon(self.base_image, pts)
+        if ok:
+            self.push_undo()
+            self.base_image = cut_img
+            self.snuggi_poly = []
+            self.update()
+            self.on_change()
+            if self.on_status_message:
+                self.on_status_message(f"✓ {msg}")
+        return ok, msg
+
+    def run_magic_bg(self, pt: QPointF) -> Tuple[bool, str]:
+        self.close_inline_editor(commit=True)
+        self._ensure_pre_snuggi_backup()
+        ok, cut_img, msg = remove_color_background(self.base_image, int(pt.x()), int(pt.y()), tolerance=32)
+        if ok:
+            self.push_undo()
+            self.base_image = cut_img
+            self.update()
+            self.on_change()
+            if self.on_status_message:
+                self.on_status_message(f"✓ {msg}")
+        return ok, msg
+
+    def _apply_snuggi_brush(self, p1: QPointF, p2: QPointF, erase: bool):
+        r = max(2.0, float(self.snuggi_brush_size))
+        if (p1 - p2).manhattanLength() < 0.5:
+            clip = QPainterPath()
+            clip.addEllipse(p1, r, r)
+        else:
+            line_path = QPainterPath()
+            line_path.moveTo(p1)
+            line_path.lineTo(p2)
+            stroker = QPainterPathStroker()
+            stroker.setWidth(r * 2.0)
+            stroker.setCapStyle(Qt.RoundCap)
+            stroker.setJoinStyle(Qt.RoundJoin)
+            clip = stroker.createStroke(line_path)
+
+        p = QPainter(self.base_image)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        if erase:
+            p.setCompositionMode(QPainter.CompositionMode_Clear)
+            p.fillPath(clip, QColor(0, 0, 0, 255))
+        else:
+            if self._pre_snuggi_image is not None and self._pre_snuggi_image.size() == self.base_image.size():
+                p.setClipPath(clip)
+                p.setCompositionMode(QPainter.CompositionMode_Source)
+                p.drawImage(0, 0, self._pre_snuggi_image)
+        p.end()
+        self.update()
+
+    def wheelEvent(self, event):
+        mods = event.modifiers()
+        if mods & Qt.AltModifier:
+            delta = event.angleDelta().y() or event.angleDelta().x()
+            if delta == 0:
+                delta = event.pixelDelta().y() or event.pixelDelta().x()
+            if delta != 0 and self.on_width_wheel is not None:
+                step = 2 if (mods & Qt.ShiftModifier) else 1
+                self.on_width_wheel(step if delta > 0 else -step)
+                event.accept()
+                return
+        if mods & Qt.ControlModifier:
+            delta = event.angleDelta().y()
+            if delta != 0:
+                self.on_zoom_wheel(1.15 if delta > 0 else 1.0 / 1.15)
+                event.accept()
+                return
+        super().wheelEvent(event)
+
+    def mousePressEvent(self, event):
+        # Commit open inline text if clicking anywhere outside it on canvas
+        if self.inline_editor is not None:
+            self.close_inline_editor(commit=True)
+
+        pt = self.to_img_pos(event.pos())
+
+        # Smart object cutout handles both LeftButton (+object) and RightButton (-background)
+        if self.tool == "smart_snuggi":
+            if event.button() == Qt.LeftButton:
+                self.dragging_mode = "smart_pos"
+                self._active_smart_stroke = ("pos", [pt])
+                self.update()
+                return
+            if event.button() == Qt.RightButton:
+                self.dragging_mode = "smart_neg"
+                self._active_smart_stroke = ("neg", [pt])
+                self.update()
+                return
+
+        if event.button() == Qt.RightButton:
+            hit = self._hit_test(pt)
+            if hit is not None:
+                self.selected_idx = hit
+                self.tool = "select"
+                self.update()
+                self.on_change()
+            return
+
+        if event.button() != Qt.LeftButton:
+            return
+        self.drag_start = pt
+
+        if self.tool == "select":
+            if self.selected_idx is not None and 0 <= self.selected_idx < len(self.items):
+                b = self._item_bounds(self.items[self.selected_idx])
+                handle = QRectF(b.right() - 12, b.bottom() - 12, 24, 24)
+                if handle.contains(pt) and self.items[self.selected_idx].kind in ("rect", "circle", "mosaic", "blur", "image", "text"):
+                    self.push_undo()
+                    self.dragging_mode = "resize"
+                    self.orig_rect = QRectF(self.items[self.selected_idx].rect)
+                    return
+
+            hit = self._hit_test(pt)
+            self.selected_idx = hit
+            if hit is not None:
+                self.push_undo()
+                self.dragging_mode = "move"
+                self.orig_rect = QRectF(self.items[hit].rect)
+                self.orig_points = [QPointF(p) for p in self.items[hit].points]
+            self.update()
+            self.on_change()
+            return
+
+        if self.tool == "crop":
+            self.dragging_mode = "crop"
+            self.crop_rect = QRectF(pt, pt)
+            self.update()
+            return
+
+        if self.tool == "snuggi":
+            self.dragging_mode = "snuggi"
+            self.snuggi_rect = QRectF(pt, pt)
+            self.update()
+            return
+
+        if self.tool == "snuggi_free":
+            self.dragging_mode = "snuggi_free"
+            self.snuggi_poly = [pt]
+            self.update()
+            return
+
+        if self.tool in ("snuggi_erase", "snuggi_restore"):
+            self._ensure_pre_snuggi_backup()
+            self.push_undo()
+            self.dragging_mode = self.tool
+            self._brush_last_pos = pt
+            self._brush_hover_pos = pt
+            self._apply_snuggi_brush(pt, pt, erase=(self.tool == "snuggi_erase"))
+            return
+
+        if self.tool == "magic_bg":
+            ok, msg = self.run_magic_bg(pt)
+            if not ok:
+                QMessageBox.warning(self, "배경색 제거", msg)
+            return
+
+        if self.tool == "ocr":
+            self.dragging_mode = "ocr"
+            self.ocr_rect = QRectF(pt, pt)
+            self.update()
+            return
+
+        if self.tool == "eraser":
+            self.dragging_mode = "erase"
+            self._erased_in_stroke = False
+            self._erase_at(pt)
+            return
+
+        if self.tool == "text":
+            hit = self._hit_test(pt)
+            if hit is not None and self.items[hit].kind == "text":
+                self.open_inline_text(self.items[hit].rect.topLeft(), edit_idx=hit)
+            else:
+                self.open_inline_text(pt, edit_idx=None)
+            return
+
+        # Drawing tools: clear selection box so no dashed outline distracts
+        self.selected_idx = None
+        self.dragging_mode = "draw"
+        if self.tool == "pen":
+            self.active_item = EditorItem(kind="pen", points=[pt], color=QColor(self.color), width=self.pen_width)
+        elif self.tool == "highlighter":
+            self.active_item = EditorItem(
+                kind="highlighter",
+                points=[pt],
+                color=QColor(self.highlighter_color),
+                width=self.highlighter_width,
+                opacity=self.highlighter_opacity,
+            )
+        elif self.tool in ("rect", "circle"):
+            if self.fill_shapes:
+                fc = QColor(self.shape_fill_color)
+                fc.setAlpha(int(255 * (self.shape_fill_opacity / 100.0)))
+                fill = fc
+            else:
+                fill = None
+            self.active_item = EditorItem(kind=self.tool, rect=QRectF(pt, pt), color=QColor(self.color), fill_color=fill, width=self.pen_width)
+        elif self.tool == "arrow":
+            self.active_item = EditorItem(kind="arrow", points=[pt, pt], color=QColor(self.color), width=self.pen_width)
+        elif self.tool == "mosaic":
+            self.active_item = EditorItem(kind="mosaic", rect=QRectF(pt, pt), strength=self.mosaic_strength)
+        elif self.tool == "blur":
+            self.active_item = EditorItem(kind="blur", rect=QRectF(pt, pt), strength=self.blur_strength)
+        self.update()
+
+    def leaveEvent(self, event):
+        if self._brush_hover_pos is not None:
+            self._brush_hover_pos = None
+            self.update()
+        super().leaveEvent(event)
+
+    def mouseMoveEvent(self, event):
+        pt = self.to_img_pos(event.pos())
+        if self.dragging_mode in ("smart_pos", "smart_neg") and self._active_smart_stroke is not None:
+            pts = self._active_smart_stroke[1]
+            if not pts or (pt - pts[-1]).manhattanLength() >= 2.5:
+                pts.append(pt)
+                self.update()
+            return
+
+        if self.tool in ("snuggi_erase", "snuggi_restore"):
+            self._brush_hover_pos = pt
+            if self.dragging_mode in ("snuggi_erase", "snuggi_restore"):
+                last = self._brush_last_pos or pt
+                self._apply_snuggi_brush(last, pt, erase=(self.dragging_mode == "snuggi_erase"))
+                self._brush_last_pos = pt
+            else:
+                self.update()
+            return
+
+        if self.dragging_mode == "move" and self.selected_idx is not None:
+            dx = pt.x() - self.drag_start.x()
+            dy = pt.y() - self.drag_start.y()
+            it = self.items[self.selected_idx]
+            it.rect = self.orig_rect.translated(dx, dy)
+            it.points = [QPointF(p.x() + dx, p.y() + dy) for p in self.orig_points]
+            self.update()
+        elif self.dragging_mode == "resize" and self.selected_idx is not None:
+            it = self.items[self.selected_idx]
+            r = QRectF(self.orig_rect)
+            r.setBottomRight(pt)
+            if r.width() >= 12 and r.height() >= 12:
+                it.rect = r
+            self.update()
+        elif self.dragging_mode == "crop" and self.crop_rect is not None:
+            if self.crop_ratio:
+                rw, rh = self.crop_ratio
+                dx = pt.x() - self.drag_start.x()
+                dy = abs(dx) * (rh / rw) * (1 if pt.y() >= self.drag_start.y() else -1)
+                self.crop_rect = QRectF(self.drag_start, QPointF(pt.x(), self.drag_start.y() + dy))
+            else:
+                self.crop_rect = QRectF(self.drag_start, pt)
+            self.update()
+        elif self.dragging_mode == "snuggi" and self.snuggi_rect is not None:
+            self.snuggi_rect = QRectF(self.drag_start, pt)
+            self.update()
+        elif self.dragging_mode == "snuggi_free":
+            if not self.snuggi_poly or (pt - self.snuggi_poly[-1]).manhattanLength() >= 2.0:
+                self.snuggi_poly.append(pt)
+                self.update()
+        elif self.dragging_mode == "ocr" and self.ocr_rect is not None:
+            self.ocr_rect = QRectF(self.drag_start, pt)
+            self.update()
+        elif self.dragging_mode == "erase":
+            self._erase_at(pt)
+        elif self.dragging_mode == "draw" and self.active_item is not None:
+            shift = bool(event.modifiers() & Qt.ShiftModifier)
+            if self.active_item.kind in ("pen", "highlighter"):
+                if shift:
+                    snapped = self._snap_line_point(self.drag_start, pt)
+                    self.active_item.points = [self.drag_start, snapped]
+                else:
+                    self.active_item.points.append(pt)
+            elif self.active_item.kind == "arrow":
+                end_pt = self._snap_line_point(self.drag_start, pt) if shift else pt
+                self.active_item.points[1] = end_pt
+            elif self.active_item.kind in ("rect", "circle") and shift:
+                dx = pt.x() - self.drag_start.x()
+                dy = pt.y() - self.drag_start.y()
+                side = max(abs(dx), abs(dy))
+                ex = self.drag_start.x() + (side if dx >= 0 else -side)
+                ey = self.drag_start.y() + (side if dy >= 0 else -side)
+                self.active_item.rect = QRectF(self.drag_start, QPointF(ex, ey))
+            else:
+                self.active_item.rect = QRectF(self.drag_start, pt)
+            self.update()
+
+    def _snap_line_point(self, start: QPointF, end: QPointF) -> QPointF:
+        """Snap to straight 0/45/90/135/180 degree lines when holding Shift."""
+        dx = end.x() - start.x()
+        dy = end.y() - start.y()
+        dist = math.hypot(dx, dy)
+        if dist < 1.0:
+            return end
+        angle = math.atan2(dy, dx)
+        snapped_angle = round(angle / (math.pi / 4.0)) * (math.pi / 4.0)
+        return QPointF(start.x() + dist * math.cos(snapped_angle), start.y() + dist * math.sin(snapped_angle))
+
+    def _erase_at(self, pt: QPointF):
+        hit = self._hit_test(pt)
+        if hit is not None:
+            if not getattr(self, "_erased_in_stroke", False):
+                self.push_undo()
+                self._erased_in_stroke = True
+            self.items.pop(hit)
+            self.selected_idx = None
+            self.update()
+            self.on_change()
+
+    def mouseReleaseEvent(self, event):
+        if self.dragging_mode in ("smart_pos", "smart_neg") and self._active_smart_stroke is not None:
+            if (self.dragging_mode == "smart_pos" and event.button() == Qt.LeftButton) or (
+                self.dragging_mode == "smart_neg" and event.button() == Qt.RightButton
+            ):
+                kind, pts = self._active_smart_stroke
+                self._active_smart_stroke = None
+                self.dragging_mode = None
+                if kind == "pos":
+                    self.smart_pos_strokes.append(pts)
+                else:
+                    self.smart_neg_strokes.append(pts)
+                self._recompute_smart_mask()
+                return
+
+        if event.button() != Qt.LeftButton:
+            return
+        if self.dragging_mode == "snuggi" and self.snuggi_rect is not None:
+            r = self.snuggi_rect.normalized().toRect()
+            self.dragging_mode = None
+            if r.width() >= 12 and r.height() >= 12:
+                ok, msg = self.run_snuggi(roi=r, keep_largest_only=True)
+                if not ok:
+                    QMessageBox.warning(self, "인물/물건 누끼", msg)
+            else:
+                self.snuggi_rect = None
+                self.update()
+            return
+
+        if self.dragging_mode == "snuggi_free":
+            pts = list(self.snuggi_poly)
+            self.dragging_mode = None
+            self.snuggi_poly = []
+            self.update()
+            if len(pts) >= 3:
+                ok, msg = self.run_freeform_snuggi(pts)
+                if not ok:
+                    QMessageBox.warning(self, "자유형 누끼", msg)
+            return
+
+        if self.dragging_mode in ("snuggi_erase", "snuggi_restore"):
+            self.dragging_mode = None
+            self._brush_last_pos = None
+            self.update()
+            self.on_change()
+            return
+
+        if self.dragging_mode == "ocr" and self.ocr_rect is not None:
+            r = self.ocr_rect.normalized().toRect().intersected(self.base_image.rect())
+            self.dragging_mode = None
+            self.ocr_rect = None
+            self.update()
+            if r.width() >= 8 and r.height() >= 8:
+                self.on_ocr_region(r)
+            return
+
+        if self.dragging_mode == "draw" and self.active_item is not None:
+            valid = True
+            if self.active_item.kind in ("rect", "circle", "mosaic", "blur"):
+                r = self.active_item.rect.normalized()
+                valid = r.width() >= 4 and r.height() >= 4
+                self.active_item.rect = r
+            elif self.active_item.kind == "arrow":
+                valid = (self.active_item.points[1] - self.active_item.points[0]).manhattanLength() >= 6
+            if valid:
+                self.push_undo()
+                self.items.append(self.active_item)
+                # Keep selected_idx = None so NO dashed border appears around newly drawn strokes/shapes!
+                self.selected_idx = None
+            self.active_item = None
+        self.dragging_mode = None
+        self.update()
+        self.on_change()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            pt = self.to_img_pos(event.pos())
+            hit = self._hit_test(pt)
+            if hit is not None:
+                if self.items[hit].kind == "text":
+                    self.open_inline_text(self.items[hit].rect.topLeft(), edit_idx=hit)
+                else:
+                    self.selected_idx = hit
+                    self.tool = "select"
+                    self.update()
+                    self.on_change()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        p.scale(self.zoom, self.zoom)
+
+        tile = 16
+        w, h = self.base_image.width(), self.base_image.height()
+        p.fillRect(0, 0, w, h, QColor("#FFFFFF"))
+        gray = QColor("#E2E8F0")
+        for y in range(0, h, tile):
+            for x in range(0, w, tile):
+                if ((x // tile) + (y // tile)) % 2 == 1:
+                    p.fillRect(x, y, min(tile, w - x), min(tile, h - y), gray)
+
+        all_items = list(self.items)
+        if self.active_item is not None:
+            all_items.append(self.active_item)
+
+        # Apply pixel-level effects (mosaic/blur) to a copy of base_image, then draw vector items directly at native screen resolution!
+        bg = self.base_image.copy()
+        for idx, it in enumerate(all_items):
+            if self.editing_text_idx is not None and idx == self.editing_text_idx:
+                continue
+            if it.kind == "mosaic":
+                bg = apply_mosaic(bg, it.rect.normalized().toRect(), it.strength)
+            elif it.kind == "blur":
+                bg = apply_blur(bg, it.rect.normalized().toRect(), it.strength)
+        p.drawImage(0, 0, bg)
+
+        for idx, it in enumerate(all_items):
+            if self.editing_text_idx is not None and idx == self.editing_text_idx:
+                continue
+            if it.kind not in ("mosaic", "blur"):
+                _draw_vector_item(p, it)
+
+        # Selection highlight ONLY when explicitly selected (select mode / right-click / layer list)
+        if self.selected_idx is not None and 0 <= self.selected_idx < len(self.items):
+            b = self._item_bounds(self.items[self.selected_idx])
+            p.setPen(QPen(QColor("#0284C7"), max(1.0, 2.0 / self.zoom), Qt.DashLine))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(b)
+            if self.items[self.selected_idx].kind in ("rect", "circle", "mosaic", "blur", "image", "text"):
+                hs = max(6.0, 10.0 / self.zoom)
+                p.fillRect(QRectF(b.right() - hs / 2, b.bottom() - hs / 2, hs, hs), QColor("#0284C7"))
+
+        if self.tool == "crop" and self.crop_rect is not None:
+            cr = self.crop_rect.normalized()
+            p.setPen(QPen(QColor("#F59E0B"), max(1.0, 2.0 / self.zoom), Qt.DashLine))
+            p.setBrush(QColor(245, 158, 11, 35))
+            p.drawRect(cr)
+
+        if self.tool == "snuggi" and self.snuggi_rect is not None:
+            sr = self.snuggi_rect.normalized()
+            p.setPen(QPen(QColor("#10B981"), max(1.0, 2.0 / self.zoom), Qt.DashLine))
+            p.setBrush(QColor(16, 185, 129, 35))
+            p.drawRect(sr)
+
+        if self.tool == "snuggi_free" and len(self.snuggi_poly) >= 2:
+            poly = QPolygonF(self.snuggi_poly)
+            p.setPen(QPen(QColor("#10B981"), max(1.5, 2.2 / self.zoom), Qt.DashLine))
+            p.setBrush(QColor(16, 185, 129, 45))
+            p.drawPolygon(poly)
+            dot_r = max(3.0, 4.5 / self.zoom)
+            p.setBrush(QColor("#059669"))
+            p.drawEllipse(self.snuggi_poly[0], dot_r, dot_r)
+
+        if self.tool in ("snuggi_erase", "snuggi_restore") and self._brush_hover_pos is not None:
+            r = max(2.0, float(self.snuggi_brush_size))
+            if self.tool == "snuggi_erase":
+                p.setPen(QPen(QColor("#EF4444"), max(1.2, 1.8 / self.zoom), Qt.DashLine))
+                p.setBrush(QColor(239, 68, 68, 45))
+            else:
+                p.setPen(QPen(QColor("#10B981"), max(1.2, 1.8 / self.zoom), Qt.DashLine))
+                p.setBrush(QColor(16, 185, 129, 45))
+            p.drawEllipse(self._brush_hover_pos, r, r)
+
+        if self.tool == "smart_snuggi":
+            if self.smart_preview_overlay is not None:
+                p.drawImage(0, 0, self.smart_preview_overlay)
+            outline_col = QColor("#F59E0B") if self.smart_inverted else QColor("#10B981")
+            for poly in self.smart_contours:
+                p.setBrush(Qt.NoBrush)
+                p.setPen(QPen(QColor(0, 0, 0, 190), max(2.2, 3.6 / self.zoom), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.drawPolygon(poly)
+                p.setPen(QPen(outline_col, max(1.4, 2.2 / self.zoom), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.drawPolygon(poly)
+
+            def _draw_seed_strokes(strokes, col: QColor):
+                pen_w = max(2.0, 3.5 / self.zoom)
+                p.setPen(QPen(col, pen_w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.setBrush(col)
+                for st in strokes:
+                    if len(st) == 1:
+                        r_dot = max(3.5, 5.0 / self.zoom)
+                        p.drawEllipse(st[0], r_dot, r_dot)
+                    elif len(st) >= 2:
+                        p.setBrush(Qt.NoBrush)
+                        path = QPainterPath()
+                        path.moveTo(st[0])
+                        for sp in st[1:]:
+                            path.lineTo(sp)
+                        p.drawPath(path)
+                        p.setBrush(col)
+
+            _draw_seed_strokes(self.smart_pos_strokes, QColor(16, 185, 129, 210))
+            _draw_seed_strokes(self.smart_neg_strokes, QColor(239, 68, 68, 210))
+            if self._active_smart_stroke is not None:
+                ak, apts = self._active_smart_stroke
+                _draw_seed_strokes([apts], QColor(16, 185, 129, 240) if ak == "pos" else QColor(239, 68, 68, 240))
+
+        if self.tool == "ocr" and self.ocr_rect is not None:
+            orr = self.ocr_rect.normalized()
+            p.setPen(QPen(QColor("#A855F7"), max(1.0, 2.0 / self.zoom), Qt.DashLine))
+            p.setBrush(QColor(168, 85, 247, 40))
+            p.drawRect(orr)
+
+
+class ZoomScrollArea(QScrollArea):
+    def __init__(self, on_zoom_wheel, parent=None, on_width_wheel=None):
+        super().__init__(parent)
+        self.on_zoom_wheel = on_zoom_wheel
+        self.on_width_wheel = on_width_wheel
+
+    def wheelEvent(self, event):
+        mods = event.modifiers()
+        if mods & Qt.AltModifier:
+            delta = event.angleDelta().y() or event.angleDelta().x()
+            if delta == 0:
+                delta = event.pixelDelta().y() or event.pixelDelta().x()
+            if delta != 0 and self.on_width_wheel is not None:
+                step = 2 if (mods & Qt.ShiftModifier) else 1
+                self.on_width_wheel(step if delta > 0 else -step)
+                event.accept()
+                return
+        if mods & Qt.ControlModifier:
+            delta = event.angleDelta().y()
+            if delta != 0:
+                self.on_zoom_wheel(1.15 if delta > 0 else 1.0 / 1.15)
+                event.accept()
+                return
+        super().wheelEvent(event)
+
+
+class EditorWindow(QMainWindow):
+    def __init__(self, image: QImage, capture_id: Optional[str], file_path: Optional[str], storage, on_saved_callback=None):
+        super().__init__()
+        self.storage = storage
+        self.capture_id = capture_id
+        self.file_path = file_path
+        self.on_saved_callback = on_saved_callback
+        self._did_initial_fit = False
+
+        self.setWindowTitle("Capture Studio - 이미지 편집기 (Ctrl+휠 확대/축소 · 탐색기 사진 드래그 지원)")
+        self.resize(1340, 860)
+        self.setAcceptDrops(True)
+        self.setStyleSheet(
+            """
+            QMainWindow { background-color: #0F172A; color: #F8FAFC; }
+            QLabel, QCheckBox { color: #F8FAFC; font-family: '맑은 고딕'; }
+            QSpinBox, QComboBox {
+                background-color: #1E293B; color: #F8FAFC;
+                border: 1px solid #475569; border-radius: 4px; padding: 3px 6px;
+            }
+            QListWidget {
+                background-color: #1E293B; color: #F8FAFC;
+                border: 1px solid #334155; border-radius: 5px;
+            }
+            QPushButton {
+                background-color: #1E293B; color: #F8FAFC;
+                border: 1px solid #334155; border-radius: 5px;
+                padding: 6px 10px; font-family: '맑은 고딕'; font-size: 12px;
+            }
+            QPushButton:hover { background-color: #334155; }
+            QPushButton:checked { background-color: #0284C7; border-color: #38BDF8; font-weight: bold; }
+            """
+        )
+
+        self.canvas = EditorCanvas(image, self._on_canvas_changed, self.run_ocr_on_region, self._zoom_by_factor)
+        self._build_ui()
+        self._refresh_layer_list()
+        self._update_status()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._did_initial_fit:
+            self._did_initial_fit = True
+            QTimer.singleShot(20, self.fit_to_window)
+
+    def fit_to_window(self):
+        vp = self.scroll.viewport().size()
+        iw = max(1, self.canvas.base_image.width())
+        ih = max(1, self.canvas.base_image.height())
+        if vp.width() > 20 and vp.height() > 20:
+            z = min((vp.width() - 12) / float(iw), (vp.height() - 12) / float(ih))
+            self.canvas.set_zoom(max(0.1, min(4.0, z)))
+
+    def _zoom_by_factor(self, factor: float):
+        self.canvas.set_zoom(self.canvas.zoom * factor)
+
+    def _build_ui(self):
+        top = QWidget()
+        top_lay = QHBoxLayout(top)
+        top_lay.setContentsMargins(8, 6, 8, 6)
+        top_lay.setSpacing(6)
+
+        for label, cb in [
+            ("저장 (Ctrl+S)", self.save_file),
+            ("다른 이름으로 저장", self.save_as),
+            ("클립보드 복사", self.copy_to_clipboard),
+            ("실행 취소 (Ctrl+Z)", self.canvas.undo),
+            ("다시 실행 (Ctrl+Y)", self.canvas.redo),
+            ("사진 붙여넣기 (Ctrl+V)", self.paste_image_menu),
+            ("화면 꽉차게", self.fit_to_window),
+            ("100%", lambda: self.canvas.set_zoom(1.0)),
+        ]:
+            btn = QPushButton(label)
+            btn.setFocusPolicy(Qt.NoFocus)
+            btn.clicked.connect(cb)
+            top_lay.addWidget(btn)
+        top_lay.addStretch()
+
+        left = QWidget()
+        left.setFixedWidth(152)
+        left_lay = QVBoxLayout(left)
+        left_lay.setContentsMargins(6, 6, 6, 6)
+        left_lay.setSpacing(5)
+
+        self.tool_buttons = {}
+        tools = [
+            ("select", "선택 / 이동"),
+            ("pen", "펜"),
+            ("highlighter", "형광펜"),
+            ("rect", "사각형"),
+            ("circle", "원형"),
+            ("arrow", "화살표"),
+            ("text", "텍스트"),
+            ("mosaic", "모자이크"),
+            ("blur", "블러"),
+            ("crop", "자르기"),
+            ("snuggi", "영역 스누끼"),
+            ("ocr", "영역 OCR"),
+        ]
+        hk_map = self.storage.settings.get("tool_hotkeys", {})
+        for tid, tname in tools:
+            hk = hk_map.get(tid, "")
+            btn = QPushButton(f"{tname} ({hk})" if hk else tname)
+            btn.setCheckable(True)
+            btn.setFocusPolicy(Qt.NoFocus)
+            btn.clicked.connect(lambda _, k=tid: self.select_tool(k))
+            left_lay.addWidget(btn)
+            self.tool_buttons[tid] = btn
+        self.tool_buttons["pen"].setChecked(True)
+        left_lay.addStretch()
+
+        self.scroll = ZoomScrollArea(self._zoom_by_factor)
+        self.scroll.setWidgetResizable(False)
+        self.scroll.setAlignment(Qt.AlignCenter)
+        self.scroll.setStyleSheet("background-color: #1E293B; border: 1px solid #334155;")
+        self.scroll.setWidget(self.canvas)
+
+        right = QWidget()
+        right.setFixedWidth(295)
+        right_lay = QVBoxLayout(right)
+        right_lay.setContentsMargins(8, 8, 8, 8)
+        right_lay.setSpacing(6)
+
+        prop_lbl = QLabel("도구 속성")
+        prop_lbl.setStyleSheet("font-weight: bold; font-size: 13px; color: #38BDF8;")
+        right_lay.addWidget(prop_lbl)
+
+        c_row = QHBoxLayout()
+        color_btn = QPushButton("선/도형 색상")
+        color_btn.clicked.connect(self._pick_color)
+        c_row.addWidget(color_btn)
+        hl_btn = QPushButton("형광펜 색상")
+        hl_btn.clicked.connect(self._pick_hl_color)
+        c_row.addWidget(hl_btn)
+        right_lay.addLayout(c_row)
+
+        w_row = QHBoxLayout()
+        w_row.addWidget(QLabel("선 굵기:"))
+        self.width_spin = QSpinBox()
+        self.width_spin.setRange(1, 20)
+        self.width_spin.setValue(3)
+        self.width_spin.valueChanged.connect(lambda v: setattr(self.canvas, "pen_width", v))
+        w_row.addWidget(self.width_spin)
+        right_lay.addLayout(w_row)
+
+        hw_row = QHBoxLayout()
+        hw_row.addWidget(QLabel("형광펜 굵기:"))
+        self.hl_width_spin = QSpinBox()
+        self.hl_width_spin.setRange(5, 50)
+        self.hl_width_spin.setValue(20)
+        self.hl_width_spin.valueChanged.connect(lambda v: setattr(self.canvas, "highlighter_width", v))
+        hw_row.addWidget(self.hl_width_spin)
+        right_lay.addLayout(hw_row)
+
+        ho_row = QHBoxLayout()
+        ho_row.addWidget(QLabel("형광펜 투명도(%):"))
+        self.hl_op_spin = QSpinBox()
+        self.hl_op_spin.setRange(15, 80)
+        self.hl_op_spin.setValue(35)
+        self.hl_op_spin.valueChanged.connect(lambda v: setattr(self.canvas, "highlighter_opacity", v))
+        ho_row.addWidget(self.hl_op_spin)
+        right_lay.addLayout(ho_row)
+
+        mb_row = QHBoxLayout()
+        mb_row.addWidget(QLabel("모자이크/블러 강도:"))
+        self.strength_spin = QSpinBox()
+        self.strength_spin.setRange(4, 32)
+        self.strength_spin.setValue(12)
+        self.strength_spin.valueChanged.connect(self._on_strength_changed)
+        mb_row.addWidget(self.strength_spin)
+        right_lay.addLayout(mb_row)
+
+        self.fill_chk = QCheckBox("도형 내부 채우기 (사각형/원형)")
+        self.fill_chk.toggled.connect(self._on_fill_changed)
+        right_lay.addWidget(self.fill_chk)
+
+        fill_row = QHBoxLayout()
+        fill_color_btn = QPushButton("채우기 색상")
+        fill_color_btn.clicked.connect(self._pick_fill_color)
+        fill_row.addWidget(fill_color_btn)
+        fill_row.addWidget(QLabel("불투명도:"))
+        self.fill_op_spin = QSpinBox()
+        self.fill_op_spin.setRange(10, 100)
+        self.fill_op_spin.setValue(100)
+        self.fill_op_spin.setSuffix("%")
+        self.fill_op_spin.valueChanged.connect(self._on_fill_opacity_changed)
+        fill_row.addWidget(self.fill_op_spin)
+        right_lay.addLayout(fill_row)
+
+        crop_row = QHBoxLayout()
+        self.ratio_cb = QComboBox()
+        self.ratio_cb.addItem("자르기 비율: 자유", None)
+        self.ratio_cb.addItem("1 : 1", (1, 1))
+        self.ratio_cb.addItem("4 : 3", (4, 3))
+        self.ratio_cb.addItem("16 : 9", (16, 9))
+        self.ratio_cb.currentIndexChanged.connect(lambda i: setattr(self.canvas, "crop_ratio", self.ratio_cb.itemData(i)))
+        crop_row.addWidget(self.ratio_cb)
+        apply_crop_btn = QPushButton("자르기 적용")
+        apply_crop_btn.clicked.connect(self.canvas.apply_crop)
+        crop_row.addWidget(apply_crop_btn)
+        right_lay.addLayout(crop_row)
+
+        layer_lbl = QLabel("편집 객체 목록 (클릭 선택 / 개별 삭제)")
+        layer_lbl.setStyleSheet("font-weight: bold; font-size: 12px; color: #38BDF8; margin-top: 4px;")
+        right_lay.addWidget(layer_lbl)
+
+        self.layer_list = QListWidget()
+        self.layer_list.setMaximumHeight(135)
+        self.layer_list.currentRowChanged.connect(self._on_layer_clicked)
+        self.layer_list.itemDoubleClicked.connect(lambda _: self._reedit_selected_text())
+        right_lay.addWidget(self.layer_list)
+
+        layer_btns = QHBoxLayout()
+        edit_txt_btn = QPushButton("텍스트 수정")
+        edit_txt_btn.clicked.connect(self._reedit_selected_text)
+        del_obj_btn = QPushButton("이 객체만 삭제")
+        del_obj_btn.setStyleSheet("background-color: #991B1B; border-color: #EF4444;")
+        del_obj_btn.clicked.connect(self.canvas.delete_selected)
+        layer_btns.addWidget(edit_txt_btn)
+        layer_btns.addWidget(del_obj_btn)
+        right_lay.addLayout(layer_btns)
+
+        ai_lbl = QLabel("스누끼(배경제거) · AI · 영역 OCR")
+        ai_lbl.setStyleSheet("font-weight: bold; font-size: 12px; color: #C084FC; margin-top: 4px;")
+        right_lay.addWidget(ai_lbl)
+
+        snuggi_btn = QPushButton("✨ 자동 스누끼 (배경 제거 → 투명 PNG)")
+        snuggi_btn.setStyleSheet("background-color: #065F46; border-color: #10B981; font-weight: bold;")
+        snuggi_btn.clicked.connect(self.run_auto_snuggi)
+        right_lay.addWidget(snuggi_btn)
+
+        ai_row = QHBoxLayout()
+        ai_face_btn = QPushButton("AI 얼굴 모자이크")
+        ai_face_btn.clicked.connect(self.run_ai_face_mosaic)
+        ocr_drag_btn = QPushButton("🔍 영역 OCR (드래그)")
+        ocr_drag_btn.setStyleSheet("background-color: #6B21A8; border-color: #C084FC; font-weight: bold;")
+        ocr_drag_btn.clicked.connect(self._start_region_ocr_mode)
+        ai_row.addWidget(ai_face_btn)
+        ai_row.addWidget(ocr_drag_btn)
+        right_lay.addLayout(ai_row)
+
+        self.ocr_edit = QTextEdit()
+        self.ocr_edit.setPlaceholderText("'영역 OCR' 선택 후 이미지에서 글자 영역을 드래그하면 해당 글자만 추출됩니다.")
+        self.ocr_edit.setStyleSheet("background-color: #1E293B; color: #F8FAFC; border: 1px solid #334155;")
+        right_lay.addWidget(self.ocr_edit, 1)
+
+        ocr_btns = QHBoxLayout()
+        ocr_copy = QPushButton("텍스트 복사")
+        ocr_copy.clicked.connect(lambda: QGuiApplication.clipboard().setText(self.ocr_edit.toPlainText()))
+        ocr_save = QPushButton("TXT 저장")
+        ocr_save.clicked.connect(self.save_ocr_txt)
+        ocr_btns.addWidget(ocr_copy)
+        ocr_btns.addWidget(ocr_save)
+        right_lay.addLayout(ocr_btns)
+
+        central = QWidget()
+        root_v = QVBoxLayout(central)
+        root_v.setContentsMargins(0, 0, 0, 0)
+        root_v.setSpacing(0)
+        root_v.addWidget(top)
+
+        body_h = QHBoxLayout()
+        body_h.addWidget(left)
+        body_h.addWidget(self.scroll, 1)
+        body_h.addWidget(right)
+        root_v.addLayout(body_h, 1)
+
+        self.status_lbl = QLabel()
+        self.status_lbl.setStyleSheet("padding: 4px 10px; background: #0B1120; color: #94A3B8; font-size: 11px;")
+        root_v.addWidget(self.status_lbl)
+
+        self.setCentralWidget(central)
+
+    def select_tool(self, tid: str):
+        self.canvas.close_inline_editor(commit=True)
+        self.canvas.tool = tid
+        if tid != "select":
+            self.canvas.selected_idx = None
+        for k, b in self.tool_buttons.items():
+            b.setChecked(k == tid)
+        self.canvas.update()
+        self._update_status()
+
+    def _start_region_ocr_mode(self):
+        self.select_tool("ocr")
+        self.status_lbl.setText("🔍 [영역 OCR 모드] 이미지 위에서 글자를 추출할 영역을 마우스로 드래그하세요.")
+
+    def _pick_color(self):
+        c = QColorDialog.getColor(self.canvas.color, self, "색상 선택")
+        if c.isValid():
+            self.canvas.color = c
+
+    def _pick_hl_color(self):
+        c = QColorDialog.getColor(self.canvas.highlighter_color, self, "형광펜 색상 선택")
+        if c.isValid():
+            self.canvas.highlighter_color = c
+
+    def _pick_fill_color(self):
+        c = QColorDialog.getColor(self.canvas.shape_fill_color, self, "도형 채우기 색상 선택")
+        if c.isValid():
+            self.canvas.shape_fill_color = c
+            self._apply_fill_to_selected()
+
+    def _on_fill_changed(self, checked: bool):
+        self.canvas.fill_shapes = checked
+        self._apply_fill_to_selected()
+
+    def _on_fill_opacity_changed(self, val: int):
+        self.canvas.shape_fill_opacity = val
+        self._apply_fill_to_selected()
+
+    def _apply_fill_to_selected(self):
+        idx = self.canvas.selected_idx
+        if idx is not None and 0 <= idx < len(self.canvas.items):
+            it = self.canvas.items[idx]
+            if it.kind in ("rect", "circle"):
+                self.canvas.push_undo()
+                if self.canvas.fill_shapes:
+                    fc = QColor(self.canvas.shape_fill_color)
+                    fc.setAlpha(int(255 * (self.canvas.shape_fill_opacity / 100.0)))
+                    it.fill_color = fc
+                else:
+                    it.fill_color = None
+                self.canvas.update()
+
+    def dragEnterEvent(self, event):
+        md = event.mimeData()
+        if md.hasUrls() or md.hasImage():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        md = event.mimeData()
+        if md.hasUrls():
+            for url in md.urls():
+                local = url.toLocalFile()
+                if local and os.path.isfile(local):
+                    qimg = QImage(local)
+                    if not qimg.isNull():
+                        self.canvas.add_pasted_image(qimg)
+            event.acceptProposedAction()
+        elif md.hasImage():
+            qimg = QImage(md.imageData())
+            if not qimg.isNull():
+                self.canvas.add_pasted_image(qimg)
+                event.acceptProposedAction()
+
+    def _on_strength_changed(self, v: int):
+        self.canvas.mosaic_strength = v
+        self.canvas.blur_strength = v
+
+    def _reedit_selected_text(self):
+        if self.canvas.selected_idx is not None:
+            self.canvas.edit_text_item(self.canvas.selected_idx)
+
+    def _refresh_layer_list(self):
+        self.layer_list.blockSignals(True)
+        self.layer_list.clear()
+        for idx, it in enumerate(self.canvas.items):
+            self.layer_list.addItem(it.display_label(idx))
+        if self.canvas.selected_idx is not None and 0 <= self.canvas.selected_idx < len(self.canvas.items):
+            self.layer_list.setCurrentRow(self.canvas.selected_idx)
+        self.layer_list.blockSignals(False)
+
+    def _on_layer_clicked(self, row: int):
+        if 0 <= row < len(self.canvas.items):
+            self.canvas.selected_idx = row
+            self.canvas.tool = "select"
+            for k, b in self.tool_buttons.items():
+                b.setChecked(k == "select")
+            self.canvas.update()
+            self._update_status()
+
+    def _on_canvas_changed(self):
+        self._refresh_layer_list()
+        self._update_status()
+        for k, b in self.tool_buttons.items():
+            b.setChecked(k == self.canvas.tool)
+
+    def _update_status(self):
+        img = self.canvas.base_image
+        self.status_lbl.setText(
+            f"원본 해상도: {img.width()} × {img.height()} px  |  확대: {int(round(self.canvas.zoom * 100))}% (Ctrl+휠 조절)  |  "
+            f"객체 수: {len(self.canvas.items)}  |  실행취소: {len(self.canvas.undo_stack)}"
+        )
+
+    def run_auto_snuggi(self):
+        ok, msg = self.canvas.run_snuggi(roi=None)
+        if ok:
+            QMessageBox.information(self, "스누끼 완료", f"{msg}\n(되돌리기는 Ctrl+Z, 정밀 분리는 '영역 스누끼' 사용)")
+        else:
+            QMessageBox.warning(self, "스누끼", msg)
+
+    def run_ocr_on_region(self, rect: QRect):
+        """Extract text ONLY from the dragged rectangle region."""
+        self.ocr_edit.setPlainText("선택한 영역에서 글자를 인식하는 중...")
+        QApplication.processEvents()
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+            tmp_path = tf.name
+        try:
+            composed = render_composite(self.canvas.base_image, self.canvas.items)
+            cropped = composed.copy(rect)
+            cropped.save(tmp_path, "PNG", 100)
+            ok, text = run_ocr(tmp_path)
+            self.ocr_edit.setPlainText(text)
+            if ok and self.capture_id:
+                self.storage.update_ocr_text(self.capture_id, text)
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
+    def paste_image_menu(self):
+        cb_img = QGuiApplication.clipboard().image()
+        if not cb_img.isNull():
+            self.canvas.add_pasted_image(cb_img)
+            return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("다른 캡처 사진 붙여넣기")
+        dlg.resize(460, 360)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("최근 캡처 목록에서 선택하거나 파일 열기를 클릭하세요:"))
+
+        lst = QListWidget()
+        captures = self.storage.list_captures()[:30]
+        for c in captures:
+            it = QListWidgetItem(f"{c['created_at']}  ({c['width']}×{c['height']})  {os.path.basename(c['file_path'])}")
+            it.setData(Qt.UserRole, c["file_path"])
+            lst.addItem(it)
+        lay.addWidget(lst)
+
+        btns = QHBoxLayout()
+        from_file = QPushButton("파일에서 선택...")
+        from_file.clicked.connect(lambda: self._paste_from_file(dlg))
+        ok = QPushButton("선택 사진 붙여넣기")
+        ok.clicked.connect(lambda: self._paste_from_list(lst, dlg))
+        cancel = QPushButton("취소")
+        cancel.clicked.connect(dlg.reject)
+        btns.addWidget(from_file)
+        btns.addStretch()
+        btns.addWidget(ok)
+        btns.addWidget(cancel)
+        lay.addLayout(btns)
+        dlg.exec_()
+
+    def _paste_from_list(self, lst: QListWidget, dlg: QDialog):
+        cur = lst.currentItem()
+        if cur:
+            path = cur.data(Qt.UserRole)
+            img = QImage(path)
+            if not img.isNull():
+                self.canvas.add_pasted_image(img)
+                dlg.accept()
+
+    def _paste_from_file(self, dlg: QDialog):
+        path, _ = QFileDialog.getOpenFileName(self, "이미지 선택", "", "Images (*.png *.jpg *.jpeg *.bmp *.webp)")
+        if path:
+            img = QImage(path)
+            if not img.isNull():
+                self.canvas.add_pasted_image(img)
+                dlg.accept()
+
+    def _save_image_high_quality(self, img: QImage, path: str) -> bool:
+        ext = os.path.splitext(path)[1].lower()
+        if ext in (".jpg", ".jpeg", ".webp"):
+            return img.save(path, None, 98)
+        return img.save(path, None, 100)
+
+    def save_file(self):
+        self.canvas.close_inline_editor(commit=True)
+        if not self.file_path:
+            self.save_as()
+            return
+        final_img = render_composite(self.canvas.base_image, self.canvas.items)
+        self._save_image_high_quality(final_img, self.file_path)
+        self.copy_to_clipboard()
+        if self.on_saved_callback:
+            self.on_saved_callback()
+        QMessageBox.information(self, "저장 완료", f"최고 해상도로 저장되었습니다:\n{self.file_path}")
+
+    def save_as(self):
+        self.canvas.close_inline_editor(commit=True)
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "다른 이름으로 저장",
+            self.file_path or "",
+            "PNG (*.png);;JPEG (*.jpg *.jpeg);;BMP (*.bmp);;WEBP (*.webp)",
+        )
+        if not path:
+            return
+        final_img = render_composite(self.canvas.base_image, self.canvas.items)
+        self._save_image_high_quality(final_img, path)
+        self.file_path = path
+        if self.on_saved_callback:
+            self.on_saved_callback()
+        QMessageBox.information(self, "저장 완료", f"최고 해상도로 저장되었습니다:\n{path}")
+
+    def copy_to_clipboard(self):
+        self.canvas.close_inline_editor(commit=True)
+        final_img = render_composite(self.canvas.base_image, self.canvas.items)
+        QGuiApplication.clipboard().setImage(final_img)
+
+    def save_ocr_txt(self):
+        path, _ = QFileDialog.getSaveFileName(self, "OCR 텍스트 저장", "", "Text Files (*.txt)")
+        if path:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(self.ocr_edit.toPlainText())
+
+    def run_ai_face_mosaic(self):
+        self.canvas.close_inline_editor(commit=True)
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+            tmp_path = tf.name
+        try:
+            render_composite(self.canvas.base_image, self.canvas.items).save(tmp_path, "PNG", 100)
+            faces = detect_faces_local(tmp_path)
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
+        if not faces:
+            QMessageBox.information(self, "AI 얼굴 모자이크", "탐지된 얼굴이 없습니다.")
+            return
+        self.canvas.push_undo()
+        for (x, y, w, h) in faces:
+            self.canvas.items.append(
+                EditorItem(kind="mosaic", rect=QRectF(x, y, w, h), strength=self.canvas.mosaic_strength)
+            )
+        self.canvas.selected_idx = None
+        self.canvas.update()
+        self.canvas.on_change()
+        QMessageBox.information(self, "AI 얼굴 모자이크", f"탐지된 얼굴 {len(faces)}곳에 모자이크를 적용했습니다.")
+
+    def keyPressEvent(self, event):
+        if self.canvas.inline_editor is not None:
+            return
+        key = event.key()
+        if key == Qt.Key_Escape:
+            self.canvas.cancel_crop()
+            return
+
+        # Build normalized QKeySequence from pressed key + modifiers
+        if key in (Qt.Key_Control, Qt.Key_Shift, Qt.Key_Alt, Qt.Key_Meta):
+            return
+        pressed_seq = QKeySequence(int(event.modifiers()) | key).toString(QKeySequence.PortableText).upper()
+
+        def matches(configured: str) -> bool:
+            if not configured:
+                return False
+            return QKeySequence(configured).toString(QKeySequence.PortableText).upper() == pressed_seq
+
+        ah = self.storage.settings.get("action_hotkeys", {})
+        if matches(ah.get("undo", "Ctrl+Z")):
+            self.canvas.undo()
+            return
+        if matches(ah.get("redo", "Ctrl+Y")):
+            self.canvas.redo()
+            return
+        if matches(ah.get("save", "Ctrl+S")):
+            self.save_file()
+            return
+        if matches(ah.get("copy", "Ctrl+C")):
+            if self.canvas.selected_idx is not None:
+                self.canvas.copy_selected()
+            else:
+                self.copy_to_clipboard()
+            return
+        if matches(ah.get("paste", "Ctrl+V")):
+            cb_img = QGuiApplication.clipboard().image()
+            if not cb_img.isNull():
+                self.canvas.add_pasted_image(cb_img)
+            else:
+                self.canvas.paste_selected_item()
+            return
+        if matches(ah.get("delete", "Delete")) or key == Qt.Key_Backspace:
+            self.canvas.delete_selected()
+            return
+        if matches(ah.get("fit", "F")):
+            self.fit_to_window()
+            return
+
+        for tid, hk in self.storage.settings.get("tool_hotkeys", {}).items():
+            if matches(hk) and tid in self.tool_buttons:
+                self.select_tool(tid)
+                return
