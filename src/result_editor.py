@@ -227,6 +227,13 @@ class CaptureResultWindow(QMainWindow):
         top_lay.addWidget(self._make_tool_btn("reset", "초기화", "", self.reset_edits, min_w=56))
         top_lay.addWidget(self._vline())
 
+        # Sortable tools container: auto-sorts by assigned shortcut (Numbers 0-9 -> Alphabet A-Z -> Other -> Unset)
+        self._tools_lay = QHBoxLayout()
+        self._tools_lay.setContentsMargins(0, 0, 0, 0)
+        self._tools_lay.setSpacing(3)
+        top_lay.addLayout(self._tools_lay)
+        self._sortable_tools = []
+
         # Unified AI·누끼 menu (Smart Cutout + Auto BG + Freeform + Subject + Invert/Restore + Brushes + OCR + Face Mosaic)
         self.ai_btn = self._make_tool_btn("ai", "AI·누끼 ▾", "K · X", checkable=True, accent=True, min_w=64)
         self.ai_btn.setPopupMode(QToolButton.InstantPopup)
@@ -247,7 +254,8 @@ class CaptureResultWindow(QMainWindow):
         self.ai_btn.setMenu(ai_menu)
         self.ai_btn.setContextMenuPolicy(Qt.CustomContextMenu)
         self.ai_btn.customContextMenuRequested.connect(self._show_ai_hotkey_menu)
-        top_lay.addWidget(self.ai_btn)
+        self._tools_lay.addWidget(self.ai_btn)
+        self._sortable_tools.append(("snuggi", self.ai_btn, 0))
 
         self.tool_buttons = {}
         self.tool_meta = {}
@@ -265,13 +273,14 @@ class CaptureResultWindow(QMainWindow):
             ("crop", "crop", "자르기", 50, "자르기 (드래그 후 떼면 즉시 자르기 · Shift: 1:1 정사각형)"),
             ("select", "select", "선택", 46, "선택 / 이동 / 크기 조절"),
         ]
-        for tid, ico, lbl, mw, tip in tool_defs:
+        for idx, (tid, ico, lbl, mw, tip) in enumerate(tool_defs, start=1):
             b = self._make_tool_btn(ico, lbl, "", lambda _, k=tid: self.select_tool(k), checkable=True, min_w=mw)
             b.setToolTip(tip)
             self._bind_hotkey_menu(b, "tool_hotkeys", tid, lbl)
-            top_lay.addWidget(b)
+            self._tools_lay.addWidget(b)
             self.tool_buttons[tid] = b
             self.tool_meta[tid] = lbl
+            self._sortable_tools.append((tid, b, idx))
 
         top_lay.addWidget(self._vline())
         self.paste_btn = self._make_tool_btn("paste_img", "사진붙이기", "", self.paste_image_menu, min_w=72)
@@ -666,6 +675,44 @@ class CaptureResultWindow(QMainWindow):
 
         p_hk = ah.get("paste", "Ctrl+V")
         self.paste_btn.setText(f"사진붙이기\n{p_hk}")
+        self._reorder_tool_buttons()
+
+    @staticmethod
+    def _hotkey_sort_key(hk: str, fallback_idx: int):
+        """Sort assigned tool shortcuts: Numbers (0-9) -> Alphabet (A-Z) -> Other combos -> Unassigned."""
+        s = (hk or "").strip().upper()
+        if not s:
+            return (3, "", fallback_idx)
+        if s.isdigit():
+            return (0, f"{int(s):04d}", fallback_idx)
+        if len(s) == 1 and "A" <= s <= "Z":
+            return (1, s, fallback_idx)
+        if s[0].isdigit():
+            return (0, f"9999_{s}", fallback_idx)
+        if "A" <= s[0] <= "Z":
+            return (2, s, fallback_idx)
+        return (2, f"~{s}", fallback_idx)
+
+    def _reorder_tool_buttons(self):
+        """Automatically reorder toolbar tool buttons: Numbers -> Alphabet -> Other -> Unassigned."""
+        if not hasattr(self, "_tools_lay") or not self._sortable_tools:
+            return
+        th = self.storage.settings.get("tool_hotkeys", {})
+
+        def _entry_key(entry):
+            tid, _, orig_idx = entry
+            if tid == "snuggi":
+                hk = th.get("snuggi", "") or th.get("ocr", "")
+            else:
+                hk = th.get(tid, "")
+            return self._hotkey_sort_key(hk, orig_idx)
+
+        ordered = sorted(self._sortable_tools, key=_entry_key)
+        while self._tools_lay.count():
+            self._tools_lay.takeAt(0)
+        for _, btn, _ in ordered:
+            self._tools_lay.addWidget(btn)
+        self._tools_lay.activate()
 
     def _bind_hotkey_menu(self, btn: QToolButton, group: str, key_id: str, label: str):
         """Right-click any toolbar icon (including 형광펜) to change its shortcut immediately!"""
@@ -725,16 +772,41 @@ class CaptureResultWindow(QMainWindow):
         if dlg.exec_() == QDialog.Accepted:
             raw = seq_ed.keySequence().toString(QKeySequence.PortableText)
             val = raw.split(",")[0].strip() if raw else ""
-            # Check conflict across tool_hotkeys & action_hotkeys
+            old_val = self.storage.settings.get(group, {}).get(key_id, "")
+            swapped_msg = ""
+            # Auto-swap with any conflicting shortcut across tool_hotkeys & action_hotkeys!
             if val:
+                norm_val = QKeySequence(val).toString(QKeySequence.PortableText).upper()
+                all_labels = {
+                    **self.tool_meta,
+                    "snuggi": "스마트 누끼",
+                    "ocr": "영역 OCR",
+                    "save": "저장",
+                    "copy": "복사",
+                    "undo": "이전",
+                    "redo": "다시",
+                    "paste": "사진붙이기",
+                    "delete": "삭제",
+                    "fit": "화면맞춤",
+                }
                 for gname in ("tool_hotkeys", "action_hotkeys"):
-                    for k, v in self.storage.settings.get(gname, {}).items():
-                        if (gname, k) != (group, key_id) and v and v.upper() == val.upper():
-                            QMessageBox.warning(self, "단축키 중복", f"'{val}' 단축키는 이미 다른 기능에 사용 중입니다.")
-                            return
+                    for k, v in list(self.storage.settings.get(gname, {}).items()):
+                        if (gname, k) != (group, key_id) and v:
+                            norm_existing = QKeySequence(v).toString(QKeySequence.PortableText).upper()
+                            if norm_existing == norm_val:
+                                self.storage.settings.setdefault(gname, {})[k] = old_val
+                                other_lbl = all_labels.get(k, k)
+                                swapped_msg = f"🔄 단축키 교체: '{label}'({val}) ↔ '{other_lbl}'({old_val or '없음'})"
+                                break
+                    if swapped_msg:
+                        break
             self.storage.settings.setdefault(group, {})[key_id] = val
             self.storage.save_settings()
             self.refresh_shortcut_labels()
+            if swapped_msg:
+                self._show_toast(swapped_msg)
+            else:
+                self._show_toast(f"✓ '{label}' 단축키가 '{val or '없음'}'(으)로 변경·정렬되었습니다!")
 
     def _switch_right_tab(self, idx: int):
         self.right_stack.setCurrentIndex(idx)
@@ -935,6 +1007,8 @@ class CaptureResultWindow(QMainWindow):
         sp = max(1, int(round(3 * eff_q)))
         bar_my = max(3, int(round(5 * eff_q)))
         self._top_lay.setSpacing(sp)
+        if hasattr(self, "_tools_lay"):
+            self._tools_lay.setSpacing(sp)
         self._top_lay.setContentsMargins(max(4, int(round(8 * eff_q))), bar_my, max(4, int(round(8 * eff_q))), bar_my)
         self.top_bar.setFixedHeight(btn_h + bar_my * 2 + 2)
 
@@ -1009,6 +1083,10 @@ class CaptureResultWindow(QMainWindow):
         self.canvas.effect_shape = "circle" if ep.get("effect_shape") == "circle" else "rect"
         self._ui_scale_pct = max(70, min(140, int(ep.get("ui_scale", 100))))
         self._auto_responsive_toolbar = bool(ep.get("auto_responsive_toolbar", True))
+        if isinstance(ep.get("color_hotkeys"), dict):
+            self.canvas.color_hotkeys = {str(k): str(v).upper() for k, v in ep["color_hotkeys"].items() if str(k) in ("1", "2", "3", "4", "5") and v}
+        if isinstance(ep.get("fill_color_hotkeys"), dict):
+            self.canvas.fill_color_hotkeys = {str(k): str(v).upper() for k, v in ep["fill_color_hotkeys"].items() if str(k) in ("1", "2", "3", "4", "5") and v}
 
         if ep.get("last_text_color"):
             self.canvas.last_text_color = QColor(ep["last_text_color"])
@@ -1062,6 +1140,8 @@ class CaptureResultWindow(QMainWindow):
             "effect_shape": self.canvas.effect_shape,
             "ui_scale": self._ui_scale_pct,
             "auto_responsive_toolbar": self._auto_responsive_toolbar,
+            "color_hotkeys": dict(self.canvas.color_hotkeys),
+            "fill_color_hotkeys": dict(self.canvas.fill_color_hotkeys),
             "last_text_color": self.canvas.last_text_color.name(),
             "last_text_bg_color": self.canvas.last_text_bg_color.name() if self.canvas.last_text_bg_color else "",
             "last_text_border_color": self.canvas.last_text_border_color.name() if self.canvas.last_text_border_color else "",
@@ -1124,7 +1204,19 @@ class CaptureResultWindow(QMainWindow):
                 self._refresh_color_swatches()
                 self._schedule_auto_save()
 
-        pick_color_with_palette(self.color_btn, cur, title, _on_sel, allow_transparent=False)
+        def _on_hk(new_map: dict):
+            self.canvas.color_hotkeys = dict(new_map)
+            self._schedule_auto_save()
+
+        pick_color_with_palette(
+            self.color_btn,
+            cur,
+            title,
+            _on_sel,
+            allow_transparent=False,
+            hotkeys=self.canvas.color_hotkeys,
+            on_hotkeys_changed=_on_hk,
+        )
 
     def _pick_fill_color(self):
         def _on_sel(c: Optional[QColor]):
@@ -1134,7 +1226,19 @@ class CaptureResultWindow(QMainWindow):
                 self._apply_fill_to_selected()
                 self._schedule_auto_save()
 
-        pick_color_with_palette(self.fill_color_btn, self.canvas.shape_fill_color, "도형 채우기 색상 선택", _on_sel, allow_transparent=False)
+        def _on_hk(new_map: dict):
+            self.canvas.fill_color_hotkeys = dict(new_map)
+            self._schedule_auto_save()
+
+        pick_color_with_palette(
+            self.fill_color_btn,
+            self.canvas.shape_fill_color,
+            "도형 채우기 색상 선택",
+            _on_sel,
+            allow_transparent=False,
+            hotkeys=self.canvas.fill_color_hotkeys,
+            on_hotkeys_changed=_on_hk,
+        )
 
     def _on_fill_changed(self, checked: bool):
         self.canvas.fill_shapes = checked

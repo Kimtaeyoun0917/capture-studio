@@ -203,7 +203,8 @@ class SettingsDialog(QDialog):
         t2.setObjectName("tabPage")
         f2 = QFormLayout(t2)
         f2.setSpacing(8)
-        hint2 = QLabel("※ 입력 칸을 클릭한 뒤 원하는 키(또는 조합키)를 직접 누르세요.")
+        hint2 = QLabel("※ 입력 칸을 클릭한 뒤 원하는 키를 누르세요. 중복 시 기존 단축키와 자동 교체(스위칭)되고, 메뉴가 번호→알파벳 순으로 정렬됩니다.")
+        hint2.setWordWrap(True)
         hint2.setStyleSheet("color: #2563EB; font-size: 11px;")
         f2.addRow(hint2)
 
@@ -328,6 +329,42 @@ class SettingsDialog(QDialog):
         btns.addWidget(save_btn)
         btns.addWidget(cancel_btn)
         lay.addLayout(btns)
+        self._wire_auto_swap_hotkeys()
+
+    def _wire_auto_swap_hotkeys(self):
+        self._hk_scopes = {
+            "global": {
+                "fixed_capture": self.gh_fixed,
+                "freeform_capture": self.gh_free,
+                "open_history": self.gh_hist,
+            },
+            "editor": {
+                **{f"tool:{k}": ed for k, ed in self.tool_inputs.items()},
+                **{f"action:{k}": ed for k, ed in self.action_inputs.items()},
+            },
+        }
+        self._prev_seq = {}
+        for scope, mp in self._hk_scopes.items():
+            for k, ed in mp.items():
+                self._prev_seq[(scope, k)] = self._seq_text(ed)
+                ed.keySequenceChanged.connect(lambda _seq, sc=scope, key=k, w=ed: self._on_seq_changed(sc, key, w))
+
+    def _on_seq_changed(self, scope: str, key: str, ed: QKeySequenceEdit):
+        new_val = self._seq_text(ed)
+        old_val = self._prev_seq.get((scope, key), "")
+        if new_val and new_val.upper() != old_val.upper():
+            norm_new = QKeySequence(new_val).toString(QKeySequence.PortableText).upper()
+            for other_k, other_ed in self._hk_scopes.get(scope, {}).items():
+                if other_k == key:
+                    continue
+                other_val = self._seq_text(other_ed)
+                if other_val and QKeySequence(other_val).toString(QKeySequence.PortableText).upper() == norm_new:
+                    other_ed.blockSignals(True)
+                    other_ed.setKeySequence(QKeySequence(old_val) if old_val else QKeySequence())
+                    other_ed.blockSignals(False)
+                    self._prev_seq[(scope, other_k)] = old_val
+                    break
+        self._prev_seq[(scope, key)] = new_val
 
     def _make_seq_edit(self, seq_str: str) -> QKeySequenceEdit:
         ed = QKeySequenceEdit()
@@ -356,17 +393,31 @@ class SettingsDialog(QDialog):
         self.auto_resp_chk.setChecked(bool(ep.get("auto_responsive_toolbar", True)))
 
         gh = s.get("global_hotkeys", {})
-        self.gh_fixed.setKeySequence(QKeySequence(gh.get("fixed_capture", "Ctrl+Shift+1")))
-        self.gh_free.setKeySequence(QKeySequence(gh.get("freeform_capture", "Ctrl+Shift+2")))
-        self.gh_hist.setKeySequence(QKeySequence(gh.get("open_history", "Ctrl+Shift+3")))
+        for ed, val in (
+            (self.gh_fixed, gh.get("fixed_capture", "Ctrl+Shift+1")),
+            (self.gh_free, gh.get("freeform_capture", "Ctrl+Shift+2")),
+            (self.gh_hist, gh.get("open_history", "Ctrl+Shift+3")),
+        ):
+            ed.blockSignals(True)
+            ed.setKeySequence(QKeySequence(val))
+            ed.blockSignals(False)
 
         th = s.get("tool_hotkeys", {})
         for tid, ed in self.tool_inputs.items():
+            ed.blockSignals(True)
             ed.setKeySequence(QKeySequence(th.get(tid, "")))
+            ed.blockSignals(False)
 
         ah = s.get("action_hotkeys", {})
         for aid, ed in self.action_inputs.items():
+            ed.blockSignals(True)
             ed.setKeySequence(QKeySequence(ah.get(aid, "")))
+            ed.blockSignals(False)
+
+        if hasattr(self, "_hk_scopes"):
+            for scope, mp in self._hk_scopes.items():
+                for k, ed in mp.items():
+                    self._prev_seq[(scope, k)] = self._seq_text(ed)
 
     def _reset_hotkeys(self):
         if QMessageBox.question(self, "단축키 초기화", "모든 전역 단축키와 편집 단축키를 기본값으로 되돌리시겠습니까?") != QMessageBox.Yes:
@@ -483,28 +534,8 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(self, "생성 실패", f"설치 EXE 생성 중 오류가 발생했습니다:\n{e}")
 
     def _commit_fields_to_storage(self) -> bool:
-        new_tools = {}
-        new_actions = {}
-        used = set()
-        for tid, ed in self.tool_inputs.items():
-            val = self._seq_text(ed)
-            if val:
-                key_u = val.upper()
-                if key_u in used:
-                    QMessageBox.warning(self, "단축키 중복", f"편집 단축키 '{val}'가 중복되었습니다.")
-                    return False
-                used.add(key_u)
-            new_tools[tid] = val
-
-        for aid, ed in self.action_inputs.items():
-            val = self._seq_text(ed)
-            if val:
-                key_u = val.upper()
-                if key_u in used:
-                    QMessageBox.warning(self, "단축키 중복", f"편집 단축키 '{val}'가 중복되었습니다.")
-                    return False
-                used.add(key_u)
-            new_actions[aid] = val
+        new_tools = {tid: self._seq_text(ed) for tid, ed in self.tool_inputs.items()}
+        new_actions = {aid: self._seq_text(ed) for aid, ed in self.action_inputs.items()}
 
         save_dir = self.dir_edit.text().strip() or CAPTURES_DIR
         self.storage.settings["auto_save"] = self.auto_save_chk.isChecked()

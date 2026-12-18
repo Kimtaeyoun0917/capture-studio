@@ -32,6 +32,7 @@ from PyQt5.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -70,14 +71,32 @@ POPULAR_COLORS = [
 
 
 class QuickColorPopup(QDialog):
-    """Popular 24-color quick palette popup with '세부 색상 설정...' button below."""
+    """
+    Popular 24-color quick palette popup with:
+    - 1~5 customizable color shortcuts (always shown FIRST in 1..5 order, with shortcut number inside swatch)
+    - Modal keyboard priority: pressing 1~5 while open selects the color immediately without tool shortcut conflict
+    - Right-click any swatch to assign/swap 1~5 shortcut or unassign
+    - '세부 색상 직접 설정...' button at bottom
+    """
 
-    def __init__(self, current: Optional[QColor], title: str, on_selected, allow_transparent: bool = False, parent=None):
+    def __init__(
+        self,
+        current: Optional[QColor],
+        title: str,
+        on_selected,
+        allow_transparent: bool = False,
+        parent=None,
+        hotkeys: Optional[dict] = None,
+        on_hotkeys_changed=None,
+    ):
         super().__init__(parent, Qt.Popup | Qt.FramelessWindowHint)
         self.current = QColor(current) if current else QColor("#EF4444")
         self.title_text = title
         self.on_selected = on_selected
         self.owner = parent
+        self.hotkeys = {str(k): str(v).upper() for k, v in (hotkeys or {}).items() if str(k) in ("1", "2", "3", "4", "5") and v}
+        self.on_hotkeys_changed = on_hotkeys_changed
+        self.setFocusPolicy(Qt.StrongFocus)
         self.setStyleSheet(
             """
             QDialog {
@@ -91,31 +110,22 @@ class QuickColorPopup(QDialog):
 
         v = QVBoxLayout(self)
         v.setContentsMargins(10, 8, 10, 10)
-        v.setSpacing(8)
+        v.setSpacing(6)
 
         hdr = QLabel(title or "대표 색상 선택")
         v.addWidget(hdr)
 
-        grid = QGridLayout()
-        grid.setSpacing(5)
-        cur_hex = current.name().upper() if current else ""
-        for idx, hx in enumerate(POPULAR_COLORS):
-            c = QColor(hx)
-            btn = QPushButton("✓" if cur_hex == hx.upper() else "")
-            btn.setFixedSize(28, 28)
-            btn.setToolTip(hx)
-            btn.setCursor(Qt.PointingHandCursor)
-            fg = contrast_text_color(c)
-            bd = "#2563EB" if cur_hex == hx.upper() else "#CBD5E1"
-            bw = "2px" if cur_hex == hx.upper() else "1px"
-            btn.setStyleSheet(
-                f"QPushButton {{ background-color: {hx}; color: {fg}; border: {bw} solid {bd}; "
-                f"border-radius: 6px; font-weight: bold; font-size: 13px; padding: 0; }}"
-                f"QPushButton:hover {{ border: 2px solid #0F172A; }}"
-            )
-            btn.clicked.connect(lambda _, col=QColor(c): self._choose(col))
-            grid.addWidget(btn, idx // 8, idx % 8)
-        v.addLayout(grid)
+        sub_hint = QLabel("⌨️ 1~5 키로 즉시 선택 · 색상 우클릭으로 1~5번 지정")
+        sub_hint.setStyleSheet("color: #2563EB; font-family: '맑은 고딕'; font-size: 10px; font-weight: normal;")
+        v.addWidget(sub_hint)
+
+        self.grid_host = QWidget()
+        self.grid = QGridLayout(self.grid_host)
+        self.grid.setContentsMargins(0, 2, 0, 2)
+        self.grid.setSpacing(5)
+        v.addWidget(self.grid_host)
+
+        self._rebuild_grid()
 
         sep = QFrame()
         sep.setFrameShape(QFrame.HLine)
@@ -126,6 +136,7 @@ class QuickColorPopup(QDialog):
         bot.setSpacing(6)
         if allow_transparent:
             tr_btn = QPushButton("투명 (없음)")
+            tr_btn.setFocusPolicy(Qt.NoFocus)
             tr_btn.setCursor(Qt.PointingHandCursor)
             tr_btn.setStyleSheet(
                 "QPushButton { background: #F8FAFC; color: #475569; border: 1px solid #CBD5E1; "
@@ -136,6 +147,7 @@ class QuickColorPopup(QDialog):
             bot.addWidget(tr_btn)
 
         more_btn = QPushButton("🎨 세부 색상 직접 설정...")
+        more_btn.setFocusPolicy(Qt.NoFocus)
         more_btn.setCursor(Qt.PointingHandCursor)
         more_btn.setStyleSheet(
             "QPushButton { background: #EFF6FF; color: #1D4ED8; border: 1px solid #93C5FD; "
@@ -146,6 +158,118 @@ class QuickColorPopup(QDialog):
         bot.addWidget(more_btn, 1)
         v.addLayout(bot)
         self.adjustSize()
+
+    def _ordered_colors(self) -> List[Tuple[str, str]]:
+        """Return [(hex_upper, hotkey_num_or_empty), ...] with 1..5 pinned FIRST in numeric order."""
+        ordered: List[Tuple[str, str]] = []
+        seen = set()
+        for num in ("1", "2", "3", "4", "5"):
+            hx = self.hotkeys.get(num, "").upper()
+            if hx and QColor(hx).isValid() and hx not in seen:
+                ordered.append((hx, num))
+                seen.add(hx)
+        cur_hex = self.current.name().upper() if self.current.isValid() else ""
+        if cur_hex and cur_hex not in seen and cur_hex not in {c.upper() for c in POPULAR_COLORS}:
+            ordered.append((cur_hex, ""))
+            seen.add(cur_hex)
+        for hx in POPULAR_COLORS:
+            u = hx.upper()
+            if u not in seen:
+                ordered.append((u, ""))
+                seen.add(u)
+        return ordered
+
+    def _rebuild_grid(self):
+        while self.grid.count():
+            item = self.grid.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        cur_hex = self.current.name().upper() if self.current.isValid() else ""
+        colors = self._ordered_colors()
+        for idx, (hx, hk_num) in enumerate(colors):
+            c = QColor(hx)
+            is_cur = (cur_hex == hx)
+            label = hk_num if hk_num else ("✓" if is_cur else "")
+            btn = QPushButton(label)
+            btn.setFixedSize(30, 30)
+            btn.setFocusPolicy(Qt.NoFocus)
+            btn.setCursor(Qt.PointingHandCursor)
+            tip = f"[{hk_num}번 단축키] {hx} (우클릭: 1~5 단축키 변경/해제)" if hk_num else f"{hx} (우클릭: 1~5번 단축키 지정)"
+            btn.setToolTip(tip)
+            fg = contrast_text_color(c)
+            if is_cur:
+                bd, bw = "#2563EB", "2.5px"
+            elif hk_num:
+                bd, bw = "#475569", "1.5px"
+            else:
+                bd, bw = "#CBD5E1", "1px"
+            btn.setStyleSheet(
+                f"QPushButton {{ background-color: {hx}; color: {fg}; border: {bw} solid {bd}; "
+                f"border-radius: 6px; font-family: '맑은 고딕'; font-weight: bold; font-size: 13px; padding: 0; }}"
+                f"QPushButton:hover {{ border: 2px solid #0F172A; }}"
+            )
+            btn.clicked.connect(lambda _, col=QColor(c): self._choose(col))
+            btn.setContextMenuPolicy(Qt.CustomContextMenu)
+            btn.customContextMenuRequested.connect(lambda pos, b=btn, hex_c=hx, cur_n=hk_num: self._show_swatch_menu(b, pos, hex_c, cur_n))
+            self.grid.addWidget(btn, idx // 8, idx % 8)
+
+    def _show_swatch_menu(self, btn: QPushButton, pos, hex_c: str, cur_num: str):
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background: #FFFFFF; color: #0F172A; border: 1px solid #CBD5E1; border-radius: 6px; padding: 4px; font-family: '맑은 고딕'; font-size: 11px; } "
+            "QMenu::item { padding: 5px 14px; border-radius: 4px; } "
+            "QMenu::item:selected { background: #EFF6FF; color: #1D4ED8; }"
+        )
+        for num in ("1", "2", "3", "4", "5"):
+            existing = self.hotkeys.get(num, "")
+            suffix = " (현재)" if num == cur_num else (f" (기존 {existing}과 교체)" if existing and existing != hex_c else "")
+            menu.addAction(f"⌨️ 단축키 {num}번 지정{suffix}", lambda n=num: self._assign_hotkey(hex_c, n))
+        if cur_num:
+            menu.addSeparator()
+            menu.addAction(f"단축키 {cur_num}번 해제", lambda: self._unassign_hotkey(cur_num))
+        menu.exec_(btn.mapToGlobal(pos))
+        self.setFocus()
+
+    def _assign_hotkey(self, hex_c: str, target_num: str):
+        hex_u = hex_c.upper()
+        # Find if this color already had another slot -> swap cleanly!
+        old_num = next((k for k, v in self.hotkeys.items() if v.upper() == hex_u), None)
+        displaced_color = self.hotkeys.get(target_num)
+        self.hotkeys[target_num] = hex_u
+        if old_num and old_num != target_num:
+            if displaced_color and displaced_color.upper() != hex_u:
+                self.hotkeys[old_num] = displaced_color.upper()
+            else:
+                self.hotkeys.pop(old_num, None)
+        if self.on_hotkeys_changed:
+            self.on_hotkeys_changed(dict(self.hotkeys))
+        self._rebuild_grid()
+        self.adjustSize()
+
+    def _unassign_hotkey(self, num: str):
+        self.hotkeys.pop(num, None)
+        if self.on_hotkeys_changed:
+            self.on_hotkeys_changed(dict(self.hotkeys))
+        self._rebuild_grid()
+        self.adjustSize()
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key == Qt.Key_Escape:
+            self.close()
+            event.accept()
+            return
+        num_map = {Qt.Key_1: "1", Qt.Key_2: "2", Qt.Key_3: "3", Qt.Key_4: "4", Qt.Key_5: "5"}
+        if key in num_map:
+            hx = self.hotkeys.get(num_map[key])
+            if hx and QColor(hx).isValid():
+                self._choose(QColor(hx))
+                event.accept()
+                return
+        # Swallow other single-key presses while popup is active so tool shortcuts don't conflict!
+        event.accept()
 
     def _choose(self, col: Optional[QColor]):
         self.close()
@@ -158,9 +282,25 @@ class QuickColorPopup(QDialog):
             self.on_selected(c)
 
 
-def pick_color_with_palette(anchor: QWidget, current: Optional[QColor], title: str, on_selected, allow_transparent: bool = False):
-    """Show QuickColorPopup anchored neatly below `anchor` (clamped inside screen)."""
-    pop = QuickColorPopup(current, title, on_selected, allow_transparent=allow_transparent, parent=anchor.window())
+def pick_color_with_palette(
+    anchor: QWidget,
+    current: Optional[QColor],
+    title: str,
+    on_selected,
+    allow_transparent: bool = False,
+    hotkeys: Optional[dict] = None,
+    on_hotkeys_changed=None,
+):
+    """Show QuickColorPopup anchored neatly below `anchor` (clamped inside screen, capturing 1~5 keys)."""
+    pop = QuickColorPopup(
+        current,
+        title,
+        on_selected,
+        allow_transparent=allow_transparent,
+        parent=anchor.window(),
+        hotkeys=hotkeys,
+        on_hotkeys_changed=on_hotkeys_changed,
+    )
     gp = anchor.mapToGlobal(QPoint(0, anchor.height() + 4))
     scr = QGuiApplication.screenAt(gp) or QGuiApplication.primaryScreen()
     if scr is not None:
@@ -171,6 +311,7 @@ def pick_color_with_palette(anchor: QWidget, current: Optional[QColor], title: s
             y = max(ag.top() + 6, anchor.mapToGlobal(QPoint(0, 0)).y() - pop.height() - 4)
         gp = QPoint(x, y)
     pop.move(gp)
+    pop.setFocus()
     pop.exec_()
 
 KIND_LABELS = {
@@ -598,7 +739,20 @@ class InlineTextEditor(QWidget):
                 self._apply_style()
             self.text_edit.setFocus()
 
-        pick_color_with_palette(self.tc_btn, self.text_color, "글자색 선택", _on_sel, allow_transparent=False)
+        def _on_hk(new_map: dict):
+            self.canvas.color_hotkeys = dict(new_map)
+            if self.canvas.on_prefs_changed:
+                self.canvas.on_prefs_changed()
+
+        pick_color_with_palette(
+            self.tc_btn,
+            self.text_color,
+            "글자색 선택",
+            _on_sel,
+            allow_transparent=False,
+            hotkeys=self.canvas.color_hotkeys,
+            on_hotkeys_changed=_on_hk,
+        )
 
     def _pick_bg(self):
         def _on_sel(c: Optional[QColor]):
@@ -607,7 +761,20 @@ class InlineTextEditor(QWidget):
             self._apply_style()
             self.text_edit.setFocus()
 
-        pick_color_with_palette(self.bg_btn, self.bg_color or QColor("#FFFF00"), "배경색 선택", _on_sel, allow_transparent=True)
+        def _on_hk(new_map: dict):
+            self.canvas.fill_color_hotkeys = dict(new_map)
+            if self.canvas.on_prefs_changed:
+                self.canvas.on_prefs_changed()
+
+        pick_color_with_palette(
+            self.bg_btn,
+            self.bg_color or QColor("#FFFF00"),
+            "배경색 선택",
+            _on_sel,
+            allow_transparent=True,
+            hotkeys=self.canvas.fill_color_hotkeys,
+            on_hotkeys_changed=_on_hk,
+        )
 
     def _clear_bg(self):
         self.bg_color = None
@@ -651,7 +818,20 @@ class InlineTextEditor(QWidget):
             self._apply_style()
             self.text_edit.setFocus()
 
-        pick_color_with_palette(self.bd_btn, self.border_color or QColor("#111827"), "테두리 색상 선택", _on_sel, allow_transparent=True)
+        def _on_hk(new_map: dict):
+            self.canvas.color_hotkeys = dict(new_map)
+            if self.canvas.on_prefs_changed:
+                self.canvas.on_prefs_changed()
+
+        pick_color_with_palette(
+            self.bd_btn,
+            self.border_color or QColor("#111827"),
+            "테두리 색상 선택",
+            _on_sel,
+            allow_transparent=True,
+            hotkeys=self.canvas.color_hotkeys,
+            on_hotkeys_changed=_on_hk,
+        )
 
     def _on_border_w_changed(self, val: int):
         self.border_width = val
@@ -841,6 +1021,8 @@ class EditorCanvas(QWidget):
         self.mosaic_strength = 12
         self.blur_strength = 10
         self.effect_shape = "rect"  # rect or circle for mosaic & blur
+        self.color_hotkeys = {"1": "#EF4444", "2": "#FFFF00", "3": "#2563EB", "4": "#22C55E", "5": "#111827"}
+        self.fill_color_hotkeys = {"1": "#FFFF00", "2": "#EF4444", "3": "#2563EB", "4": "#22C55E", "5": "#FFFFFF"}
         self.fill_shapes = False
         self.shape_fill_color = QColor("#EF4444")
         self.shape_fill_opacity = 100  # 10..100%
