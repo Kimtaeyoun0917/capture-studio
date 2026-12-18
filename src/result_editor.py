@@ -230,27 +230,22 @@ class CaptureResultWindow(QMainWindow):
         self.tool_buttons = {}
         self.tool_meta = {}
 
-        # 도형 dropdown (사각형 / 원형 / 화살표)
-        self.shape_btn = self._make_tool_btn("shape", "도형 ▾", "R·O·A", checkable=True, min_w=64)
-        self.shape_btn.setPopupMode(QToolButton.InstantPopup)
-        shape_menu = QMenu(self)
-        shape_menu.addAction("사각형 (Shift: 정사각형)", lambda: self.select_tool("rect"))
-        shape_menu.addAction("원형 (Shift: 정원)", lambda: self.select_tool("circle"))
-        shape_menu.addAction("화살표 (Shift: 직선)", lambda: self.select_tool("arrow"))
-        self.shape_btn.setMenu(shape_menu)
-        top_lay.addWidget(self.shape_btn)
-
-        for tid, ico, lbl, mw in [
-            ("pen", "pen", "펜", 52),
-            ("highlighter", "highlighter", "형광펜", 58),
-            ("text", "text", "텍스트", 56),
-            ("eraser", "eraser", "지우개", 56),
-            ("mosaic", "mosaic", "모자이크", 62),
-            ("blur", "blur", "블러", 52),
-            ("crop", "crop", "자르기", 56),
-            ("select", "select", "선택", 52),
-        ]:
+        tool_defs = [
+            ("rect", "rect", "사각형", 50, "사각형 (Shift: 정사각형)"),
+            ("circle", "circle", "원형", 48, "원형 (Shift: 정원)"),
+            ("arrow", "arrow", "화살표", 50, "화살표 (Shift: 직선)"),
+            ("pen", "pen", "펜", 46, "펜 (Shift: 직선)"),
+            ("highlighter", "highlighter", "형광펜", 54, "형광펜 (Shift: 직선)"),
+            ("text", "text", "텍스트", 50, "텍스트 입력"),
+            ("eraser", "eraser", "지우개", 50, "객체 지우개"),
+            ("mosaic", "mosaic", "모자이크", 56, "모자이크"),
+            ("blur", "blur", "블러", 46, "블러"),
+            ("crop", "crop", "자르기", 50, "자르기"),
+            ("select", "select", "선택", 46, "선택 / 이동 / 크기 조절"),
+        ]
+        for tid, ico, lbl, mw, tip in tool_defs:
             b = self._make_tool_btn(ico, lbl, "", lambda _, k=tid: self.select_tool(k), checkable=True, min_w=mw)
+            b.setToolTip(tip)
             self._bind_hotkey_menu(b, "tool_hotkeys", tid, lbl)
             top_lay.addWidget(b)
             self.tool_buttons[tid] = b
@@ -631,11 +626,6 @@ class CaptureResultWindow(QMainWindow):
             hk = ah.get(aid, "")
             btn.setText(f"{lbl}\n{hk}" if hk else lbl)
 
-        r_hk = th.get("rect", "R")
-        o_hk = th.get("circle", "O")
-        a_hk = th.get("arrow", "A")
-        self.shape_btn.setText(f"도형 ▾\n{r_hk}·{o_hk}·{a_hk}")
-
         k_hk = th.get("snuggi", "K")
         x_hk = th.get("ocr", "X")
         sub_hk = "·".join(h for h in (k_hk, x_hk) if h)
@@ -863,7 +853,6 @@ class CaptureResultWindow(QMainWindow):
             self.canvas.selected_idx = None
         for k, b in self.tool_buttons.items():
             b.setChecked(k == tid)
-        self.shape_btn.setChecked(tid in ("rect", "circle", "arrow"))
         self.ai_btn.setChecked(tid in ("smart_snuggi", "snuggi", "snuggi_free", "magic_bg", "snuggi_erase", "snuggi_restore", "ocr"))
         self._update_snuggi_bar()
 
@@ -1227,7 +1216,6 @@ class CaptureResultWindow(QMainWindow):
             self.canvas.tool = "select"
             for k, b in self.tool_buttons.items():
                 b.setChecked(k == "select")
-            self.shape_btn.setChecked(False)
             self.ai_btn.setChecked(False)
             self._update_snuggi_bar()
             self.canvas.update()
@@ -1241,7 +1229,6 @@ class CaptureResultWindow(QMainWindow):
         self._update_status()
         for k, b in self.tool_buttons.items():
             b.setChecked(k == self.canvas.tool)
-        self.shape_btn.setChecked(self.canvas.tool in ("rect", "circle", "arrow"))
         self.ai_btn.setChecked(self.canvas.tool in ("smart_snuggi", "snuggi", "snuggi_free", "magic_bg", "snuggi_erase", "snuggi_restore", "ocr"))
         self._update_snuggi_bar()
 

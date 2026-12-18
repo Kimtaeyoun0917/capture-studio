@@ -145,6 +145,23 @@ def get_icon(name: str, color: str = "#1E293B", size: int = 24) -> QIcon:
             p.setBrush(QColor("#FFFFFF"))
             p.drawEllipse(QRectF(10.5, 10.5, 9, 9))
 
+        elif name == "rect":
+            p.setPen(_pen(c, 2.0))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(QRectF(4.5, 5.5, 15, 13), 1.5, 1.5)
+
+        elif name == "circle":
+            p.setPen(_pen(c, 2.0))
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(QRectF(4.5, 4.5, 15, 15))
+
+        elif name == "arrow":
+            p.setPen(_pen(c, 2.0))
+            p.drawLine(QPointF(5.0, 19.0), QPointF(17.5, 6.5))
+            p.setBrush(c)
+            p.setPen(_pen(c, 1.4))
+            p.drawPolygon(QPolygonF([QPointF(19.0, 5.0), QPointF(12.2, 6.2), QPointF(17.8, 11.8)]))
+
         elif name == "pen":
             p.setPen(_pen(c, 1.9))
             p.drawLine(QPointF(5, 19), QPointF(16.5, 7.5))
