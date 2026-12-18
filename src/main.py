@@ -175,6 +175,18 @@ class SettingsDialog(QDialog):
         self.max_hist_spin.setValue(min(999, int(self.storage.settings.get("max_history", 999))))
         f1.addRow("최근 캡처 최대 보관 수 (화면 100장 표시):", self.max_hist_spin)
 
+        ep = self.storage.settings.get("editor_prefs", {})
+        self.ui_scale_spin = QSpinBox()
+        self.ui_scale_spin.setRange(70, 140)
+        self.ui_scale_spin.setSingleStep(5)
+        self.ui_scale_spin.setSuffix("%")
+        self.ui_scale_spin.setValue(max(70, min(140, int(ep.get("ui_scale", 100)))))
+        f1.addRow("메뉴 아이콘·글자 크기 (70%~140%):", self.ui_scale_spin)
+
+        self.auto_resp_chk = QCheckBox("창 크기에 따라 메뉴 아이콘·글자 크기 자동 반응형 조절")
+        self.auto_resp_chk.setChecked(bool(ep.get("auto_responsive_toolbar", True)))
+        f1.addRow(self.auto_resp_chk)
+
         gh = self.storage.settings.get("global_hotkeys", {})
         self.gh_fixed = self._make_seq_edit(gh.get("fixed_capture", "Ctrl+Shift+1"))
         self.gh_free = self._make_seq_edit(gh.get("freeform_capture", "Ctrl+Shift+2"))
@@ -339,6 +351,9 @@ class SettingsDialog(QDialog):
         self.date_sub_chk.setChecked(s.get("auto_save_date_subfolder", True))
         self.auto_copy_chk.setChecked(s.get("auto_copy_clipboard", True))
         self.max_hist_spin.setValue(min(999, int(s.get("max_history", 999))))
+        ep = s.get("editor_prefs", {})
+        self.ui_scale_spin.setValue(max(70, min(140, int(ep.get("ui_scale", 100)))))
+        self.auto_resp_chk.setChecked(bool(ep.get("auto_responsive_toolbar", True)))
 
         gh = s.get("global_hotkeys", {})
         self.gh_fixed.setKeySequence(QKeySequence(gh.get("fixed_capture", "Ctrl+Shift+1")))
@@ -374,22 +389,22 @@ class SettingsDialog(QDialog):
         QMessageBox.information(self, "초기화 완료", "모든 설정이 기본값으로 초기화되었습니다.")
 
     def _save_all_settings_now(self):
-        if not self._commit_fields_to_storage():
-            return
         if self.on_save_editor_prefs:
             self.on_save_editor_prefs()
+        if not self._commit_fields_to_storage():
+            return
         self.on_applied()
         QMessageBox.information(
             self,
             "설정 저장 완료",
-            "단축키, 선 굵기, 투명도, 색상, 도형 채우기, 텍스트 스타일 등 모든 현재 설정이 저장되었습니다.",
+            "단축키, 메뉴 크기, 선 굵기, 투명도, 색상, 도형 채우기, 텍스트 스타일 등 모든 현재 설정이 저장되었습니다.",
         )
 
     def _backup_json(self):
-        if not self._commit_fields_to_storage():
-            return
         if self.on_save_editor_prefs:
             self.on_save_editor_prefs()
+        if not self._commit_fields_to_storage():
+            return
         path, _ = QFileDialog.getSaveFileName(self, "설정 백업 저장", "CaptureStudio_설정백업.json", "JSON (*.json)")
         if not path:
             return
@@ -430,10 +445,10 @@ class SettingsDialog(QDialog):
         return path if path and os.path.isfile(path) else None
 
     def _export_portable_setup_exe(self):
-        if not self._commit_fields_to_storage():
-            return
         if self.on_save_editor_prefs:
             self.on_save_editor_prefs()
+        if not self._commit_fields_to_storage():
+            return
         tpl = self._find_setup_template()
         if not tpl:
             return
@@ -497,6 +512,9 @@ class SettingsDialog(QDialog):
         self.storage.settings["auto_save_date_subfolder"] = self.date_sub_chk.isChecked()
         self.storage.settings["auto_copy_clipboard"] = self.auto_copy_chk.isChecked()
         self.storage.settings["max_history"] = self.max_hist_spin.value()
+        ep = self.storage.settings.setdefault("editor_prefs", {})
+        ep["ui_scale"] = self.ui_scale_spin.value()
+        ep["auto_responsive_toolbar"] = self.auto_resp_chk.isChecked()
         self.storage.settings["global_hotkeys"] = {
             "fixed_capture": self._seq_text(self.gh_fixed) or "Ctrl+Shift+1",
             "freeform_capture": self._seq_text(self.gh_free) or "Ctrl+Shift+2",
@@ -509,10 +527,10 @@ class SettingsDialog(QDialog):
         return True
 
     def _save(self):
-        if not self._commit_fields_to_storage():
-            return
         if self.on_save_editor_prefs:
             self.on_save_editor_prefs()
+        if not self._commit_fields_to_storage():
+            return
         self.on_applied()
         self.accept()
 
@@ -787,7 +805,7 @@ class MainWindow(QMainWindow):
             self.editor.refresh_shortcut_labels()
 
     def open_manual(self):
-        dlg = ManualDialog(self)
+        dlg = ManualDialog(self, storage=self.storage)
         dlg.exec_()
 
     def open_settings(self):

@@ -25,6 +25,8 @@ from PyQt5.QtWidgets import (
     QDialog,
     QFileDialog,
     QFontComboBox,
+    QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QListWidget,
@@ -56,6 +58,121 @@ def contrast_text_color(c: QColor) -> str:
     lum = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
     return "#111827" if lum >= 140 else "#FFFFFF"
 
+
+POPULAR_COLORS = [
+    # Row 1: Vivid primary / highlight colors
+    "#EF4444", "#F97316", "#FFFF00", "#84CC16", "#22C55E", "#0EA5E9", "#2563EB", "#8B5CF6",
+    # Row 2: Pastel / highlighter / accent colors
+    "#FDA4AF", "#FDBA74", "#FEF08A", "#86EFAC", "#7DD3FC", "#C4B5FD", "#EC4899", "#14B8A6",
+    # Row 3: Neutrals & deep professional colors
+    "#FFFFFF", "#CBD5E1", "#64748B", "#334155", "#111827", "#B91C1C", "#1E3A8A", "#78350F",
+]
+
+
+class QuickColorPopup(QDialog):
+    """Popular 24-color quick palette popup with '세부 색상 설정...' button below."""
+
+    def __init__(self, current: Optional[QColor], title: str, on_selected, allow_transparent: bool = False, parent=None):
+        super().__init__(parent, Qt.Popup | Qt.FramelessWindowHint)
+        self.current = QColor(current) if current else QColor("#EF4444")
+        self.title_text = title
+        self.on_selected = on_selected
+        self.owner = parent
+        self.setStyleSheet(
+            """
+            QDialog {
+                background-color: #FFFFFF;
+                border: 1.5px solid #94A3B8;
+                border-radius: 10px;
+            }
+            QLabel { color: #334155; font-family: '맑은 고딕'; font-size: 11px; font-weight: bold; }
+            """
+        )
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(10, 8, 10, 10)
+        v.setSpacing(8)
+
+        hdr = QLabel(title or "대표 색상 선택")
+        v.addWidget(hdr)
+
+        grid = QGridLayout()
+        grid.setSpacing(5)
+        cur_hex = current.name().upper() if current else ""
+        for idx, hx in enumerate(POPULAR_COLORS):
+            c = QColor(hx)
+            btn = QPushButton("✓" if cur_hex == hx.upper() else "")
+            btn.setFixedSize(28, 28)
+            btn.setToolTip(hx)
+            btn.setCursor(Qt.PointingHandCursor)
+            fg = contrast_text_color(c)
+            bd = "#2563EB" if cur_hex == hx.upper() else "#CBD5E1"
+            bw = "2px" if cur_hex == hx.upper() else "1px"
+            btn.setStyleSheet(
+                f"QPushButton {{ background-color: {hx}; color: {fg}; border: {bw} solid {bd}; "
+                f"border-radius: 6px; font-weight: bold; font-size: 13px; padding: 0; }}"
+                f"QPushButton:hover {{ border: 2px solid #0F172A; }}"
+            )
+            btn.clicked.connect(lambda _, col=QColor(c): self._choose(col))
+            grid.addWidget(btn, idx // 8, idx % 8)
+        v.addLayout(grid)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.HLine)
+        sep.setStyleSheet("color: #E2E8F0;")
+        v.addWidget(sep)
+
+        bot = QHBoxLayout()
+        bot.setSpacing(6)
+        if allow_transparent:
+            tr_btn = QPushButton("투명 (없음)")
+            tr_btn.setCursor(Qt.PointingHandCursor)
+            tr_btn.setStyleSheet(
+                "QPushButton { background: #F8FAFC; color: #475569; border: 1px solid #CBD5E1; "
+                "border-radius: 5px; padding: 5px 8px; font-family: '맑은 고딕'; font-size: 11px; }"
+                "QPushButton:hover { background: #F1F5F9; }"
+            )
+            tr_btn.clicked.connect(lambda: self._choose(None))
+            bot.addWidget(tr_btn)
+
+        more_btn = QPushButton("🎨 세부 색상 직접 설정...")
+        more_btn.setCursor(Qt.PointingHandCursor)
+        more_btn.setStyleSheet(
+            "QPushButton { background: #EFF6FF; color: #1D4ED8; border: 1px solid #93C5FD; "
+            "border-radius: 5px; padding: 5px 10px; font-family: '맑은 고딕'; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { background: #DBEAFE; }"
+        )
+        more_btn.clicked.connect(self._open_custom_dialog)
+        bot.addWidget(more_btn, 1)
+        v.addLayout(bot)
+        self.adjustSize()
+
+    def _choose(self, col: Optional[QColor]):
+        self.close()
+        self.on_selected(col)
+
+    def _open_custom_dialog(self):
+        self.close()
+        c = QColorDialog.getColor(self.current, self.owner, self.title_text)
+        if c.isValid():
+            self.on_selected(c)
+
+
+def pick_color_with_palette(anchor: QWidget, current: Optional[QColor], title: str, on_selected, allow_transparent: bool = False):
+    """Show QuickColorPopup anchored neatly below `anchor` (clamped inside screen)."""
+    pop = QuickColorPopup(current, title, on_selected, allow_transparent=allow_transparent, parent=anchor.window())
+    gp = anchor.mapToGlobal(QPoint(0, anchor.height() + 4))
+    scr = QGuiApplication.screenAt(gp) or QGuiApplication.primaryScreen()
+    if scr is not None:
+        ag = scr.availableGeometry()
+        x = max(ag.left() + 6, min(gp.x(), ag.right() - pop.width() - 6))
+        y = gp.y()
+        if y + pop.height() > ag.bottom() - 6:
+            y = max(ag.top() + 6, anchor.mapToGlobal(QPoint(0, 0)).y() - pop.height() - 4)
+        gp = QPoint(x, y)
+    pop.move(gp)
+    pop.exec_()
+
 KIND_LABELS = {
     "pen": "펜",
     "highlighter": "형광펜",
@@ -79,6 +196,7 @@ class EditorItem:
     width: int = 3
     opacity: int = 100
     strength: int = 12
+    shape: str = "rect"  # rect, circle (used by mosaic & blur)
     text: str = ""
     font_family: str = "맑은 고딕"
     font_size: int = 18
@@ -102,6 +220,7 @@ class EditorItem:
             width=self.width,
             opacity=self.opacity,
             strength=self.strength,
+            shape=self.shape,
             text=self.text,
             font_family=self.font_family,
             font_size=self.font_size,
@@ -135,7 +254,7 @@ def _point_to_segment_dist(p: QPointF, a: QPointF, b: QPointF) -> float:
     return math.hypot(p.x() - proj_x, p.y() - proj_y)
 
 
-def apply_mosaic(img: QImage, rect: QRect, block_size: int) -> QImage:
+def apply_mosaic(img: QImage, rect: QRect, block_size: int, shape: str = "rect") -> QImage:
     r = rect.intersected(img.rect())
     if r.width() < 2 or r.height() < 2:
         return img
@@ -148,12 +267,17 @@ def apply_mosaic(img: QImage, rect: QRect, block_size: int) -> QImage:
     )
     out = img.copy()
     p = QPainter(out)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    if shape == "circle":
+        clip = QPainterPath()
+        clip.addEllipse(QRectF(r))
+        p.setClipPath(clip)
     p.drawImage(r.topLeft(), pixelated)
     p.end()
     return out
 
 
-def apply_blur(img: QImage, rect: QRect, radius: int) -> QImage:
+def apply_blur(img: QImage, rect: QRect, radius: int, shape: str = "rect") -> QImage:
     r = rect.intersected(img.rect())
     if r.width() < 2 or r.height() < 2:
         return img
@@ -177,6 +301,11 @@ def apply_blur(img: QImage, rect: QRect, radius: int) -> QImage:
 
     out = img.copy()
     p = QPainter(out)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    if shape == "circle":
+        clip = QPainterPath()
+        clip.addEllipse(QRectF(r))
+        p.setClipPath(clip)
     p.drawImage(r.topLeft(), qblur)
     p.end()
     return out
@@ -204,9 +333,9 @@ def render_composite(base_image: QImage, items: List[EditorItem], skip_idx: Opti
         if skip_idx is not None and idx == skip_idx:
             continue
         if it.kind == "mosaic":
-            res = apply_mosaic(res, it.rect.normalized().toRect(), it.strength)
+            res = apply_mosaic(res, it.rect.normalized().toRect(), it.strength, shape=it.shape)
         elif it.kind == "blur":
-            res = apply_blur(res, it.rect.normalized().toRect(), it.strength)
+            res = apply_blur(res, it.rect.normalized().toRect(), it.strength, shape=it.shape)
         else:
             p = QPainter(res)
             p.setRenderHint(QPainter.Antialiasing, True)
@@ -462,20 +591,23 @@ class InlineTextEditor(QWidget):
         self.deleteLater()
 
     def _pick_tc(self):
-        c = QColorDialog.getColor(self.text_color, self, "글자색 선택")
-        if c.isValid():
-            self.text_color = c
-            self.canvas.last_text_color = QColor(c)
-            self._apply_style()
-        self.text_edit.setFocus()
+        def _on_sel(c: Optional[QColor]):
+            if c is not None and c.isValid():
+                self.text_color = c
+                self.canvas.last_text_color = QColor(c)
+                self._apply_style()
+            self.text_edit.setFocus()
+
+        pick_color_with_palette(self.tc_btn, self.text_color, "글자색 선택", _on_sel, allow_transparent=False)
 
     def _pick_bg(self):
-        c = QColorDialog.getColor(self.bg_color or QColor("#FFFFFF"), self, "배경색 선택")
-        if c.isValid():
-            self.bg_color = c
-            self.canvas.last_text_bg_color = QColor(c)
+        def _on_sel(c: Optional[QColor]):
+            self.bg_color = QColor(c) if (c is not None and c.isValid()) else None
+            self.canvas.last_text_bg_color = QColor(self.bg_color) if self.bg_color else None
             self._apply_style()
-        self.text_edit.setFocus()
+            self.text_edit.setFocus()
+
+        pick_color_with_palette(self.bg_btn, self.bg_color or QColor("#FFFF00"), "배경색 선택", _on_sel, allow_transparent=True)
 
     def _clear_bg(self):
         self.bg_color = None
@@ -498,17 +630,28 @@ class InlineTextEditor(QWidget):
         self.text_edit.setFocus()
 
     def _pick_border(self):
-        c = QColorDialog.getColor(self.border_color or QColor("#111827"), self, "테두리 색상 선택")
-        if c.isValid():
-            self.border_color = c
-            self.canvas.last_text_border_color = QColor(c)
-            if self.border_width == 0:
-                self.border_width = 2
+        def _on_sel(c: Optional[QColor]):
+            if c is None:
+                self.border_color = None
+                self.border_width = 0
                 self.bd_spin.blockSignals(True)
-                self.bd_spin.setValue(2)
+                self.bd_spin.setValue(0)
                 self.bd_spin.blockSignals(False)
+                self.canvas.last_text_border_color = None
+                self.canvas.last_text_border_width = 0
+            elif c.isValid():
+                self.border_color = c
+                self.canvas.last_text_border_color = QColor(c)
+                if self.border_width == 0:
+                    self.border_width = 2
+                    self.bd_spin.blockSignals(True)
+                    self.bd_spin.setValue(2)
+                    self.bd_spin.blockSignals(False)
+                    self.canvas.last_text_border_width = 2
             self._apply_style()
-        self.text_edit.setFocus()
+            self.text_edit.setFocus()
+
+        pick_color_with_palette(self.bd_btn, self.border_color or QColor("#111827"), "테두리 색상 선택", _on_sel, allow_transparent=True)
 
     def _on_border_w_changed(self, val: int):
         self.border_width = val
@@ -536,6 +679,8 @@ class InlineTextEditor(QWidget):
         self.canvas.last_text_bg_color = QColor(self.bg_color) if self.bg_color else None
         self.canvas.last_text_border_color = QColor(self.border_color) if self.border_color else None
         self.canvas.last_text_border_width = self.border_width
+        if self.canvas.on_prefs_changed:
+            self.canvas.on_prefs_changed()
 
         fg_on_tc = contrast_text_color(self.text_color)
         self.tc_btn.setStyleSheet(
@@ -659,7 +804,18 @@ class InlineTextEditor(QWidget):
 
 
 class EditorCanvas(QWidget):
-    def __init__(self, image: QImage, on_change, on_ocr_region, on_zoom_wheel, parent=None, on_status_message=None, on_width_wheel=None):
+    def __init__(
+        self,
+        image: QImage,
+        on_change,
+        on_ocr_region,
+        on_zoom_wheel,
+        parent=None,
+        on_status_message=None,
+        on_width_wheel=None,
+        on_crop_finished=None,
+        on_prefs_changed=None,
+    ):
         super().__init__(parent)
         self.base_image = image.convertToFormat(QImage.Format_ARGB32)
         self._pre_snuggi_image: Optional[QImage] = self.base_image.copy()
@@ -672,6 +828,8 @@ class EditorCanvas(QWidget):
         self.on_zoom_wheel = on_zoom_wheel
         self.on_status_message = on_status_message
         self.on_width_wheel = on_width_wheel
+        self.on_crop_finished = on_crop_finished
+        self.on_prefs_changed = on_prefs_changed
 
         self.tool = "pen"
         self.color = QColor("#EF4444")
@@ -682,6 +840,7 @@ class EditorCanvas(QWidget):
         self.snuggi_brush_size = 20
         self.mosaic_strength = 12
         self.blur_strength = 10
+        self.effect_shape = "rect"  # rect or circle for mosaic & blur
         self.fill_shapes = False
         self.shape_fill_color = QColor("#EF4444")
         self.shape_fill_opacity = 100  # 10..100%
@@ -1341,9 +1500,9 @@ class EditorCanvas(QWidget):
         elif self.tool == "arrow":
             self.active_item = EditorItem(kind="arrow", points=[pt, pt], color=QColor(self.color), width=self.pen_width)
         elif self.tool == "mosaic":
-            self.active_item = EditorItem(kind="mosaic", rect=QRectF(pt, pt), strength=self.mosaic_strength)
+            self.active_item = EditorItem(kind="mosaic", rect=QRectF(pt, pt), strength=self.mosaic_strength, shape=self.effect_shape)
         elif self.tool == "blur":
-            self.active_item = EditorItem(kind="blur", rect=QRectF(pt, pt), strength=self.blur_strength)
+            self.active_item = EditorItem(kind="blur", rect=QRectF(pt, pt), strength=self.blur_strength, shape=self.effect_shape)
         self.update()
 
     def leaveEvent(self, event):
@@ -1386,7 +1545,15 @@ class EditorCanvas(QWidget):
                 it.rect = r
             self.update()
         elif self.dragging_mode == "crop" and self.crop_rect is not None:
-            if self.crop_ratio:
+            shift = bool(event.modifiers() & Qt.ShiftModifier)
+            if shift:
+                dx = pt.x() - self.drag_start.x()
+                dy = pt.y() - self.drag_start.y()
+                side = max(abs(dx), abs(dy))
+                ex = self.drag_start.x() + (side if dx >= 0 else -side)
+                ey = self.drag_start.y() + (side if dy >= 0 else -side)
+                self.crop_rect = QRectF(self.drag_start, QPointF(ex, ey))
+            elif self.crop_ratio:
                 rw, rh = self.crop_ratio
                 dx = pt.x() - self.drag_start.x()
                 dy = abs(dx) * (rh / rw) * (1 if pt.y() >= self.drag_start.y() else -1)
@@ -1417,7 +1584,7 @@ class EditorCanvas(QWidget):
             elif self.active_item.kind == "arrow":
                 end_pt = self._snap_line_point(self.drag_start, pt) if shift else pt
                 self.active_item.points[1] = end_pt
-            elif self.active_item.kind in ("rect", "circle") and shift:
+            elif self.active_item.kind in ("rect", "circle", "mosaic", "blur") and shift:
                 dx = pt.x() - self.drag_start.x()
                 dy = pt.y() - self.drag_start.y()
                 side = max(abs(dx), abs(dy))
@@ -1467,6 +1634,19 @@ class EditorCanvas(QWidget):
 
         if event.button() != Qt.LeftButton:
             return
+        if self.dragging_mode == "crop" and self.crop_rect is not None:
+            r = self.crop_rect.normalized().toRect().intersected(self.base_image.rect())
+            self.dragging_mode = None
+            if r.width() >= 10 and r.height() >= 10:
+                if self.on_crop_finished is not None:
+                    self.on_crop_finished()
+                else:
+                    self.apply_crop()
+            else:
+                self.crop_rect = None
+                self.update()
+            return
+
         if self.dragging_mode == "snuggi" and self.snuggi_rect is not None:
             r = self.snuggi_rect.normalized().toRect()
             self.dragging_mode = None
@@ -1563,9 +1743,9 @@ class EditorCanvas(QWidget):
             if self.editing_text_idx is not None and idx == self.editing_text_idx:
                 continue
             if it.kind == "mosaic":
-                bg = apply_mosaic(bg, it.rect.normalized().toRect(), it.strength)
+                bg = apply_mosaic(bg, it.rect.normalized().toRect(), it.strength, shape=it.shape)
             elif it.kind == "blur":
-                bg = apply_blur(bg, it.rect.normalized().toRect(), it.strength)
+                bg = apply_blur(bg, it.rect.normalized().toRect(), it.strength, shape=it.shape)
         p.drawImage(0, 0, bg)
 
         for idx, it in enumerate(all_items):
@@ -1573,6 +1753,16 @@ class EditorCanvas(QWidget):
                 continue
             if it.kind not in ("mosaic", "blur"):
                 _draw_vector_item(p, it)
+
+        # Live outline guide while dragging mosaic or blur so rect/circle boundary is crystal clear
+        if self.active_item is not None and self.active_item.kind in ("mosaic", "blur"):
+            ar = self.active_item.rect.normalized()
+            p.setPen(QPen(QColor("#0284C7"), max(1.0, 1.8 / self.zoom), Qt.DashLine))
+            p.setBrush(Qt.NoBrush)
+            if self.active_item.shape == "circle":
+                p.drawEllipse(ar)
+            else:
+                p.drawRect(ar)
 
         # Selection highlight ONLY when explicitly selected (select mode / right-click / layer list)
         if self.selected_idx is not None and 0 <= self.selected_idx < len(self.items):
@@ -1586,9 +1776,25 @@ class EditorCanvas(QWidget):
 
         if self.tool == "crop" and self.crop_rect is not None:
             cr = self.crop_rect.normalized()
-            p.setPen(QPen(QColor("#F59E0B"), max(1.0, 2.0 / self.zoom), Qt.DashLine))
+            p.setPen(QPen(QColor("#F59E0B"), max(1.2, 2.0 / self.zoom), Qt.DashLine))
             p.setBrush(QColor(245, 158, 11, 35))
             p.drawRect(cr)
+            # Live pixel dimension pill while dragging instant crop
+            cw, ch = int(round(cr.width())), int(round(cr.height()))
+            if cw >= 4 and ch >= 4:
+                f = QFont("맑은 고딕", max(8, int(round(10 / self.zoom))), QFont.Bold)
+                p.setFont(f)
+                badge_txt = f"{cw} × {ch}"
+                fm = QFontMetrics(f)
+                bw = fm.horizontalAdvance(badge_txt) + max(8, int(12 / self.zoom))
+                bh = fm.height() + max(4, int(6 / self.zoom))
+                bx = cr.left()
+                by = cr.top() - bh - max(2, int(4 / self.zoom))
+                if by < 0:
+                    by = cr.top() + max(2, int(4 / self.zoom))
+                p.fillRect(QRectF(bx, by, bw, bh), QColor(15, 23, 42, 215))
+                p.setPen(QColor("#FDE68A"))
+                p.drawText(QRectF(bx, by, bw, bh), Qt.AlignCenter, badge_txt)
 
         if self.tool == "snuggi" and self.snuggi_rect is not None:
             sr = self.snuggi_rect.normalized()

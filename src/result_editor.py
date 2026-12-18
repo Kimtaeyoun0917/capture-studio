@@ -31,7 +31,14 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from editor_window import EditorCanvas, EditorItem, ZoomScrollArea, contrast_text_color, render_composite
+from editor_window import (
+    EditorCanvas,
+    EditorItem,
+    ZoomScrollArea,
+    contrast_text_color,
+    pick_color_with_palette,
+    render_composite,
+)
 from icons import get_icon
 from manual_dialog import ManualDialog
 from ocr_ai import detect_faces_local, run_ocr
@@ -65,9 +72,18 @@ class CaptureResultWindow(QMainWindow):
         self.file_path: Optional[str] = None
         self._orig_image: Optional[QImage] = None
         self._allow_close = False
+        self._ui_scale_pct = 100
+        self._auto_responsive_toolbar = True
+        self._last_eff_scale = None
+        self._toolbar_btn_specs = []
+
+        self._auto_save_timer = QTimer(self)
+        self._auto_save_timer.setSingleShot(True)
+        self._auto_save_timer.timeout.connect(lambda: self.save_editor_prefs(show_toast=False))
 
         self.setWindowTitle("Capture Studio - 결과창")
         self.setWindowIcon(get_icon("rect_capture", "#2563EB", 28))
+        self.setMinimumSize(760, 480)
         self.resize(1380, 840)
         self.setAcceptDrops(True)
         self.setStyleSheet(
@@ -106,11 +122,14 @@ class CaptureResultWindow(QMainWindow):
             self._zoom_by_factor,
             on_status_message=self._show_toast,
             on_width_wheel=self._adjust_width_by_delta,
+            on_crop_finished=self.apply_crop_and_record,
+            on_prefs_changed=self._schedule_auto_save,
         )
         self._build_ui()
         self.load_editor_prefs()
         self.refresh_shortcut_labels()
         self.refresh_recent_list()
+        self._apply_toolbar_scale(force=True)
 
     def _make_tool_btn(
         self,
@@ -159,6 +178,7 @@ class CaptureResultWindow(QMainWindow):
             )
         if cb:
             btn.clicked.connect(cb)
+        self._toolbar_btn_specs.append((btn, icon_name, accent, min_w))
         return btn
 
     def _vline(self, h: int = 40) -> QFrame:
@@ -175,11 +195,12 @@ class CaptureResultWindow(QMainWindow):
         root_v.setSpacing(0)
 
         # 1. Top Modern Crisp Toolbar (Vector icons + Label + Shortcut)
-        top_bar = QFrame()
-        top_bar.setStyleSheet("background-color: #FFFFFF; border-bottom: 1px solid #CBD5E1;")
-        top_lay = QHBoxLayout(top_bar)
-        top_lay.setContentsMargins(10, 6, 10, 6)
-        top_lay.setSpacing(4)
+        self.top_bar = QFrame()
+        self.top_bar.setStyleSheet("background-color: #FFFFFF; border-bottom: 1px solid #CBD5E1;")
+        self._top_lay = QHBoxLayout(self.top_bar)
+        top_lay = self._top_lay
+        top_lay.setContentsMargins(8, 5, 8, 5)
+        top_lay.setSpacing(3)
 
         self.new_cap_btn = self._make_tool_btn("new_capture", "새캡처 ▾", "", min_w=72)
         self.new_cap_btn.setPopupMode(QToolButton.InstantPopup)
@@ -207,7 +228,7 @@ class CaptureResultWindow(QMainWindow):
         top_lay.addWidget(self._vline())
 
         # Unified AI·누끼 menu (Smart Cutout + Auto BG + Freeform + Subject + Invert/Restore + Brushes + OCR + Face Mosaic)
-        self.ai_btn = self._make_tool_btn("ai", "AI·누끼 ▾", "K · X", checkable=True, accent=True, min_w=78)
+        self.ai_btn = self._make_tool_btn("ai", "AI·누끼 ▾", "K · X", checkable=True, accent=True, min_w=64)
         self.ai_btn.setPopupMode(QToolButton.InstantPopup)
         ai_menu = QMenu(self)
         ai_menu.addAction("✨ 스마트 객체 누끼 (인물·물건 클릭 테두리 자동인식)", self._start_smart_snuggi)
@@ -239,9 +260,9 @@ class CaptureResultWindow(QMainWindow):
             ("highlighter", "highlighter", "형광펜", 54, "형광펜 (Shift: 직선)"),
             ("text", "text", "텍스트", 50, "텍스트 입력"),
             ("eraser", "eraser", "지우개", 50, "객체 지우개"),
-            ("mosaic", "mosaic", "모자이크", 56, "모자이크"),
-            ("blur", "blur", "블러", 46, "블러"),
-            ("crop", "crop", "자르기", 50, "자르기"),
+            ("mosaic", "mosaic", "모자이크", 56, "모자이크 (사각형/원형 · Shift: 정사각형/정원)"),
+            ("blur", "blur", "블러", 46, "블러 (사각형/원형 · Shift: 정사각형/정원)"),
+            ("crop", "crop", "자르기", 50, "자르기 (드래그 후 떼면 즉시 자르기 · Shift: 1:1 정사각형)"),
             ("select", "select", "선택", 46, "선택 / 이동 / 크기 조절"),
         ]
         for tid, ico, lbl, mw, tip in tool_defs:
@@ -262,17 +283,19 @@ class CaptureResultWindow(QMainWindow):
         top_lay.addWidget(manual_btn)
         top_lay.addStretch()
 
-        root_v.addWidget(top_bar)
+        root_v.addWidget(self.top_bar)
 
-        # 2. Sleek Sub-bar (Grouped tool properties)
-        sub_bar = QFrame()
-        sub_bar.setStyleSheet("background-color: #F8FAFC; border-bottom: 1px solid #CBD5E1;")
-        sub_lay = QHBoxLayout(sub_bar)
-        sub_lay.setContentsMargins(12, 6, 12, 6)
-        sub_lay.setSpacing(8)
+        # 2. Sleek Sub-bar (Grouped tool properties — auto-saved on every change)
+        self.sub_bar = QFrame()
+        self.sub_bar.setStyleSheet("background-color: #F8FAFC; border-bottom: 1px solid #CBD5E1;")
+        self._sub_lay = QHBoxLayout(self.sub_bar)
+        sub_lay = self._sub_lay
+        sub_lay.setContentsMargins(10, 5, 10, 5)
+        sub_lay.setSpacing(7)
 
         self.color_btn = QPushButton("색상")
-        self.color_btn.setFixedWidth(58)
+        self.color_btn.setFixedWidth(56)
+        self.color_btn.setToolTip("대표 색상 팔레트 및 세부 색상 선택")
         self.color_btn.clicked.connect(self._pick_color)
         sub_lay.addWidget(self.color_btn)
 
@@ -289,16 +312,17 @@ class CaptureResultWindow(QMainWindow):
         self.hl_op_spin.setRange(15, 80)
         self.hl_op_spin.setValue(35)
         self.hl_op_spin.setSuffix("%")
-        self.hl_op_spin.valueChanged.connect(lambda v: setattr(self.canvas, "highlighter_opacity", v))
+        self.hl_op_spin.valueChanged.connect(self._on_hl_opacity_changed)
         sub_lay.addWidget(self.hl_op_spin)
 
-        sub_lay.addWidget(self._vline(24))
+        sub_lay.addWidget(self._vline(22))
 
         self.fill_chk = QCheckBox("도형 채우기")
         self.fill_chk.toggled.connect(self._on_fill_changed)
         sub_lay.addWidget(self.fill_chk)
 
         self.fill_color_btn = QPushButton("채우기색")
+        self.fill_color_btn.setToolTip("도형 내부 대표 색상 팔레트 및 세부 색상 선택")
         self.fill_color_btn.clicked.connect(self._pick_fill_color)
         sub_lay.addWidget(self.fill_color_btn)
 
@@ -309,7 +333,7 @@ class CaptureResultWindow(QMainWindow):
         self.fill_op_spin.valueChanged.connect(self._on_fill_opacity_changed)
         sub_lay.addWidget(self.fill_op_spin)
 
-        sub_lay.addWidget(self._vline(24))
+        sub_lay.addWidget(self._vline(22))
 
         sub_lay.addWidget(QLabel("모자이크/블러:"))
         self.strength_spin = QSpinBox()
@@ -318,33 +342,33 @@ class CaptureResultWindow(QMainWindow):
         self.strength_spin.valueChanged.connect(self._on_strength_changed)
         sub_lay.addWidget(self.strength_spin)
 
-        sub_lay.addWidget(self._vline(24))
+        self.eff_rect_btn = QPushButton("□ 사각")
+        self.eff_rect_btn.setCheckable(True)
+        self.eff_rect_btn.setChecked(True)
+        self.eff_rect_btn.setToolTip("사각형 모자이크/블러 (Shift: 정사각형)")
+        self.eff_rect_btn.clicked.connect(lambda: self._set_effect_shape("rect"))
+        sub_lay.addWidget(self.eff_rect_btn)
 
-        self.ratio_cb = QComboBox()
-        self.ratio_cb.addItem("자르기: 자유", None)
-        self.ratio_cb.addItem("1 : 1", (1, 1))
-        self.ratio_cb.addItem("4 : 3", (4, 3))
-        self.ratio_cb.addItem("16 : 9", (16, 9))
-        self.ratio_cb.currentIndexChanged.connect(lambda i: setattr(self.canvas, "crop_ratio", self.ratio_cb.itemData(i)))
-        sub_lay.addWidget(self.ratio_cb)
+        self.eff_circle_btn = QPushButton("○ 원형")
+        self.eff_circle_btn.setCheckable(True)
+        self.eff_circle_btn.setToolTip("원형 모자이크/블러 (Shift: 정원)")
+        self.eff_circle_btn.clicked.connect(lambda: self._set_effect_shape("circle"))
+        sub_lay.addWidget(self.eff_circle_btn)
 
-        apply_crop = QPushButton("자르기 적용")
-        apply_crop.clicked.connect(self.apply_crop_and_record)
-        sub_lay.addWidget(apply_crop)
+        sub_lay.addWidget(self._vline(22))
 
-        del_sel_btn = QPushButton("선택 삭제")
-        del_sel_btn.setStyleSheet("color: #DC2626; border-color: #FCA5A5; font-weight: bold;")
-        del_sel_btn.clicked.connect(self.canvas.delete_selected)
-        sub_lay.addWidget(del_sel_btn)
-
-        save_prefs_btn = QPushButton("💾 설정저장")
-        save_prefs_btn.setToolTip("현재 굵기·투명도·색상·도형채우기·텍스트 스타일 등 모든 편집 설정 저장")
-        save_prefs_btn.setStyleSheet("color: #0F766E; border-color: #5EEAD4; background-color: #F0FDFA; font-weight: bold;")
-        save_prefs_btn.clicked.connect(lambda: self.save_editor_prefs(show_toast=True))
-        sub_lay.addWidget(save_prefs_btn)
+        sub_lay.addWidget(QLabel("메뉴크기:"))
+        self.ui_scale_spin = QSpinBox()
+        self.ui_scale_spin.setRange(70, 140)
+        self.ui_scale_spin.setSingleStep(5)
+        self.ui_scale_spin.setValue(100)
+        self.ui_scale_spin.setSuffix("%")
+        self.ui_scale_spin.setToolTip("상단 메뉴 아이콘·글자 크기 조절 (창 크기에 따라 반응형 자동 조절)")
+        self.ui_scale_spin.valueChanged.connect(self._on_ui_scale_changed)
+        sub_lay.addWidget(self.ui_scale_spin)
 
         sub_lay.addStretch()
-        root_v.addWidget(sub_bar)
+        root_v.addWidget(self.sub_bar)
 
         # 2b. Contextual Smart Cutout Bar (auto-shown whenever any 누끼 mode is active)
         self.snuggi_bar = QFrame()
@@ -872,6 +896,8 @@ class CaptureResultWindow(QMainWindow):
         self._refresh_color_swatches()
         self.canvas.update()
         self._update_status()
+        if tid == "crop":
+            self._show_toast("✂️ 자를 영역을 드래그하고 마우스를 떼면 즉시 잘립니다 (Shift: 1:1 정사각형)")
 
     def _refresh_color_swatches(self):
         c = self.canvas.highlighter_color if self.canvas.tool == "highlighter" else self.canvas.color
@@ -885,8 +911,84 @@ class CaptureResultWindow(QMainWindow):
             f"border: 1px solid #94A3B8; font-weight: bold;"
         )
 
+    def _schedule_auto_save(self):
+        self._auto_save_timer.start(220)
+
+    def _apply_toolbar_scale(self, force: bool = False):
+        """Scale top toolbar icons, fonts, and spacing responsively to window width & user ui_scale."""
+        user_f = max(0.70, min(1.40, self._ui_scale_pct / 100.0))
+        if self._auto_responsive_toolbar:
+            win_f = max(0.60, min(1.15, self.width() / 1360.0))
+            eff = min(user_f * win_f, max(0.58, (self.width() - 28.0) / 1220.0))
+        else:
+            eff = user_f
+        eff = max(0.58, min(1.40, eff))
+        eff_q = round(eff * 25.0) / 25.0
+        if not force and self._last_eff_scale == eff_q:
+            return
+        self._last_eff_scale = eff_q
+
+        ico_sz = max(14, int(round(24 * eff_q)))
+        font_px = max(8, int(round(11 * eff_q)))
+        pad_y = max(3, int(round(4 * eff_q)))
+        btn_h = max(56, int(round(ico_sz + font_px * 3.2 + pad_y * 2 + 10)))
+        sp = max(1, int(round(3 * eff_q)))
+        bar_my = max(3, int(round(5 * eff_q)))
+        self._top_lay.setSpacing(sp)
+        self._top_lay.setContentsMargins(max(4, int(round(8 * eff_q))), bar_my, max(4, int(round(8 * eff_q))), bar_my)
+        self.top_bar.setFixedHeight(btn_h + bar_my * 2 + 2)
+
+        for btn, ico_name, accent, base_min_w in self._toolbar_btn_specs:
+            min_w = max(30, int(round(base_min_w * eff_q)))
+            pad_x = max(2, int(round((6 if accent else 3) * eff_q)))
+            btn.setIcon(get_icon(ico_name, "#6D28D9" if accent else "#1E293B", ico_sz))
+            btn.setIconSize(QSize(ico_sz, ico_sz))
+            btn.setMinimumWidth(min_w)
+            btn.setFixedHeight(btn_h)
+            if accent:
+                btn.setStyleSheet(
+                    f"QToolButton {{ background-color: #F5F3FF; color: #5B21B6; border: 1px solid #DDD6FE; "
+                    f"border-radius: 8px; padding: {pad_y}px {pad_x}px; font-family: '맑은 고딕'; font-size: {font_px}px; font-weight: bold; }} "
+                    f"QToolButton:hover {{ background-color: #EDE9FE; border-color: #A78BFA; }} "
+                    f"QToolButton:checked {{ background-color: #EDE9FE; border: 1.5px solid #7C3AED; color: #4C1D95; font-weight: bold; }} "
+                    f"QToolButton::menu-indicator {{ image: none; width: 0px; }}"
+                )
+            else:
+                btn.setStyleSheet(
+                    f"QToolButton {{ background-color: transparent; color: #1E293B; border: 1px solid transparent; "
+                    f"border-radius: 8px; padding: {pad_y}px {pad_x}px; font-family: '맑은 고딕'; font-size: {font_px}px; }} "
+                    f"QToolButton:hover {{ background-color: #F1F5F9; border-color: #E2E8F0; color: #0F172A; }} "
+                    f"QToolButton:checked {{ background-color: #EFF6FF; border: 1.5px solid #2563EB; color: #1D4ED8; font-weight: bold; }} "
+                    f"QToolButton::menu-indicator {{ image: none; width: 0px; }}"
+                )
+            btn.updateGeometry()
+        self._top_lay.activate()
+
+        sub_font = max(10, min(14, int(round(12 * eff_q))))
+        sub_pad_x = max(5, int(round(8 * eff_q)))
+        sub_pad_y = max(3, int(round(4 * eff_q)))
+        self._sub_lay.setSpacing(max(4, int(round(7 * eff_q))))
+        self.sub_bar.setStyleSheet(
+            f"QFrame {{ background-color: #F8FAFC; border-bottom: 1px solid #CBD5E1; }} "
+            f"QLabel, QCheckBox {{ color: #1E293B; font-family: '맑은 고딕'; font-size: {sub_font}px; background: transparent; }} "
+            f"QSpinBox {{ background-color: #FFFFFF; color: #0F172A; border: 1px solid #CBD5E1; border-radius: 5px; padding: 2px 5px; font-size: {sub_font}px; }} "
+            f"QPushButton {{ background-color: #FFFFFF; color: #1E293B; border: 1px solid #CBD5E1; border-radius: 6px; padding: {sub_pad_y}px {sub_pad_x}px; font-size: {sub_font}px; }} "
+            f"QPushButton:hover {{ background-color: #F1F5F9; border-color: #94A3B8; }} "
+            f"QPushButton:checked {{ background-color: #EFF6FF; border-color: #2563EB; color: #1D4ED8; font-weight: bold; }}"
+        )
+        self._refresh_color_swatches()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply_toolbar_scale()
+
+    def _on_ui_scale_changed(self, pct: int):
+        self._ui_scale_pct = max(70, min(140, pct))
+        self._apply_toolbar_scale(force=True)
+        self._schedule_auto_save()
+
     def load_editor_prefs(self):
-        """Load all saved editor preferences (colors, widths, opacities, text styles) into canvas & toolbar."""
+        """Load all saved editor preferences (colors, widths, opacities, effect shape, UI scale, text styles)."""
         ep = self.storage.settings.get("editor_prefs", {})
         if not isinstance(ep, dict):
             return
@@ -904,6 +1006,9 @@ class CaptureResultWindow(QMainWindow):
         self.canvas.shape_fill_opacity = max(10, min(100, int(ep.get("shape_fill_opacity", 100))))
         self.canvas.mosaic_strength = max(4, min(32, int(ep.get("mosaic_strength", 12))))
         self.canvas.blur_strength = max(4, min(32, int(ep.get("blur_strength", 10))))
+        self.canvas.effect_shape = "circle" if ep.get("effect_shape") == "circle" else "rect"
+        self._ui_scale_pct = max(70, min(140, int(ep.get("ui_scale", 100))))
+        self._auto_responsive_toolbar = bool(ep.get("auto_responsive_toolbar", True))
 
         if ep.get("last_text_color"):
             self.canvas.last_text_color = QColor(ep["last_text_color"])
@@ -920,8 +1025,8 @@ class CaptureResultWindow(QMainWindow):
         self.canvas.last_text_align = str(ep.get("last_text_align", "center"))
         self.canvas.last_text_v_align = str(ep.get("last_text_v_align", "center"))
 
-        # Sync toolbar spinboxes & checkboxes without emitting spurious signals
-        for w in (self.width_spin, self.hl_op_spin, self.fill_chk, self.fill_op_spin, self.strength_spin):
+        # Sync toolbar widgets without emitting spurious signals
+        for w in (self.width_spin, self.hl_op_spin, self.fill_chk, self.fill_op_spin, self.strength_spin, self.ui_scale_spin):
             w.blockSignals(True)
         if self.canvas.tool == "highlighter":
             self.width_spin.setValue(self.canvas.highlighter_width)
@@ -933,12 +1038,15 @@ class CaptureResultWindow(QMainWindow):
         self.fill_chk.setChecked(self.canvas.fill_shapes)
         self.fill_op_spin.setValue(self.canvas.shape_fill_opacity)
         self.strength_spin.setValue(self.canvas.mosaic_strength)
-        for w in (self.width_spin, self.hl_op_spin, self.fill_chk, self.fill_op_spin, self.strength_spin):
+        self.ui_scale_spin.setValue(self._ui_scale_pct)
+        self.eff_rect_btn.setChecked(self.canvas.effect_shape == "rect")
+        self.eff_circle_btn.setChecked(self.canvas.effect_shape == "circle")
+        for w in (self.width_spin, self.hl_op_spin, self.fill_chk, self.fill_op_spin, self.strength_spin, self.ui_scale_spin):
             w.blockSignals(False)
-        self._refresh_color_swatches()
+        self._apply_toolbar_scale(force=True)
 
     def save_editor_prefs(self, show_toast: bool = False):
-        """Persist ALL current editor widths, opacities, colors, shape fill, and text styles."""
+        """Persist ALL current editor widths, opacities, colors, shape fill, effect shape, UI scale, and text styles."""
         self.storage.settings["editor_prefs"] = {
             "color": self.canvas.color.name(),
             "highlighter_color": self.canvas.highlighter_color.name(),
@@ -951,6 +1059,9 @@ class CaptureResultWindow(QMainWindow):
             "shape_fill_opacity": self.canvas.shape_fill_opacity,
             "mosaic_strength": self.canvas.mosaic_strength,
             "blur_strength": self.canvas.blur_strength,
+            "effect_shape": self.canvas.effect_shape,
+            "ui_scale": self._ui_scale_pct,
+            "auto_responsive_toolbar": self._auto_responsive_toolbar,
             "last_text_color": self.canvas.last_text_color.name(),
             "last_text_bg_color": self.canvas.last_text_bg_color.name() if self.canvas.last_text_bg_color else "",
             "last_text_border_color": self.canvas.last_text_border_color.name() if self.canvas.last_text_border_color else "",
@@ -965,7 +1076,7 @@ class CaptureResultWindow(QMainWindow):
         }
         self.storage.save_settings()
         if show_toast:
-            self._show_toast("✓ 현재 굵기·투명도·색상·텍스트 등 모든 편집 설정을 저장했습니다!")
+            self._show_toast("✓ 모든 편집 설정이 자동 저장되었습니다!")
 
     def apply_crop_and_record(self):
         """Crop image, save it into recent captures list, and copy to clipboard immediately."""
@@ -994,31 +1105,46 @@ class CaptureResultWindow(QMainWindow):
             self.canvas.update()
         else:
             self.canvas.pen_width = v
+        self._schedule_auto_save()
+
+    def _on_hl_opacity_changed(self, v: int):
+        self.canvas.highlighter_opacity = v
+        self._schedule_auto_save()
 
     def _pick_color(self):
         cur = self.canvas.highlighter_color if self.canvas.tool == "highlighter" else self.canvas.color
-        c = QColorDialog.getColor(cur, self, "색상 선택")
-        if c.isValid():
-            if self.canvas.tool == "highlighter":
-                self.canvas.highlighter_color = c
-            else:
-                self.canvas.color = c
-            self._refresh_color_swatches()
+        title = "형광펜 색상 선택" if self.canvas.tool == "highlighter" else "선/도형 색상 선택"
+
+        def _on_sel(c: Optional[QColor]):
+            if c is not None and c.isValid():
+                if self.canvas.tool == "highlighter":
+                    self.canvas.highlighter_color = c
+                else:
+                    self.canvas.color = c
+                self._refresh_color_swatches()
+                self._schedule_auto_save()
+
+        pick_color_with_palette(self.color_btn, cur, title, _on_sel, allow_transparent=False)
 
     def _pick_fill_color(self):
-        c = QColorDialog.getColor(self.canvas.shape_fill_color, self, "도형 채우기 색상 선택")
-        if c.isValid():
-            self.canvas.shape_fill_color = c
-            self._refresh_color_swatches()
-            self._apply_fill_to_selected()
+        def _on_sel(c: Optional[QColor]):
+            if c is not None and c.isValid():
+                self.canvas.shape_fill_color = c
+                self._refresh_color_swatches()
+                self._apply_fill_to_selected()
+                self._schedule_auto_save()
+
+        pick_color_with_palette(self.fill_color_btn, self.canvas.shape_fill_color, "도형 채우기 색상 선택", _on_sel, allow_transparent=False)
 
     def _on_fill_changed(self, checked: bool):
         self.canvas.fill_shapes = checked
         self._apply_fill_to_selected()
+        self._schedule_auto_save()
 
     def _on_fill_opacity_changed(self, val: int):
         self.canvas.shape_fill_opacity = val
         self._apply_fill_to_selected()
+        self._schedule_auto_save()
 
     def _apply_fill_to_selected(self):
         idx = self.canvas.selected_idx
@@ -1037,6 +1163,20 @@ class CaptureResultWindow(QMainWindow):
     def _on_strength_changed(self, v: int):
         self.canvas.mosaic_strength = v
         self.canvas.blur_strength = v
+        self._schedule_auto_save()
+
+    def _set_effect_shape(self, shape: str):
+        self.canvas.effect_shape = "circle" if shape == "circle" else "rect"
+        self.eff_rect_btn.setChecked(self.canvas.effect_shape == "rect")
+        self.eff_circle_btn.setChecked(self.canvas.effect_shape == "circle")
+        idx = self.canvas.selected_idx
+        if idx is not None and 0 <= idx < len(self.canvas.items):
+            it = self.canvas.items[idx]
+            if it.kind in ("mosaic", "blur"):
+                self.canvas.push_undo()
+                it.shape = self.canvas.effect_shape
+                self.canvas.update()
+        self._schedule_auto_save()
 
     def _start_region_ocr_mode(self):
         self._switch_right_tab(2)
@@ -1313,7 +1453,7 @@ class CaptureResultWindow(QMainWindow):
                 event.acceptProposedAction()
 
     def open_manual(self):
-        dlg = ManualDialog(self)
+        dlg = ManualDialog(self, storage=self.storage)
         dlg.exec_()
 
     def keyPressEvent(self, event):

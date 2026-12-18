@@ -4,14 +4,15 @@ from PyQt5.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPix
 
 
 def _make_icon(draw_fn, size: int = 24, color: str = "#1E293B") -> QIcon:
-    # Render at 2x for crisp HiDPI / 4K sharpness
+    # Render at 2x for crisp HiDPI / 4K sharpness, scaling the 24x24 design grid cleanly to any target size
     scale = 2
     px = QPixmap(size * scale, size * scale)
     px.fill(Qt.transparent)
     p = QPainter(px)
     p.setRenderHint(QPainter.Antialiasing, True)
-    p.scale(scale, scale)
-    draw_fn(p, size, QColor(color))
+    unit = (size / 24.0) * scale
+    p.scale(unit, unit)
+    draw_fn(p, 24, QColor(color))
     p.end()
     px.setDevicePixelRatio(scale)
     return QIcon(px)
