@@ -33,6 +33,7 @@ from PyQt5.QtWidgets import (
 
 from editor_window import EditorCanvas, EditorItem, ZoomScrollArea, contrast_text_color, render_composite
 from icons import get_icon
+from manual_dialog import ManualDialog
 from ocr_ai import detect_faces_local, run_ocr
 from storage import CAPTURES_DIR, EXPORTS_DIR, StorageService
 
@@ -255,7 +256,10 @@ class CaptureResultWindow(QMainWindow):
         self.paste_btn = self._make_tool_btn("paste_img", "사진붙이기", "", self.paste_image_menu, min_w=72)
         self._bind_hotkey_menu(self.paste_btn, "action_hotkeys", "paste", "사진붙이기")
         top_lay.addWidget(self.paste_btn)
-        top_lay.addWidget(self._make_tool_btn("settings", "설정", "", self.on_open_settings, min_w=52))
+        top_lay.addWidget(self._make_tool_btn("settings", "설정", "", self.on_open_settings, min_w=48))
+        manual_btn = self._make_tool_btn("help", "매뉴얼", "F1", self.open_manual, min_w=50)
+        manual_btn.setToolTip("초보자 사용 매뉴얼 열기 (F1)")
+        top_lay.addWidget(manual_btn)
         top_lay.addStretch()
 
         root_v.addWidget(top_bar)
@@ -1308,10 +1312,17 @@ class CaptureResultWindow(QMainWindow):
                 self.canvas.add_pasted_image(qimg)
                 event.acceptProposedAction()
 
+    def open_manual(self):
+        dlg = ManualDialog(self)
+        dlg.exec_()
+
     def keyPressEvent(self, event):
         if self.canvas.inline_editor is not None:
             return
         key = event.key()
+        if key == Qt.Key_F1:
+            self.open_manual()
+            return
         if key in (Qt.Key_Return, Qt.Key_Enter):
             if self.canvas.tool == "smart_snuggi" and self.canvas.smart_mask is not None:
                 self._apply_smart_snuggi()

@@ -244,4 +244,12 @@ def get_icon(name: str, color: str = "#1E293B", size: int = 24) -> QIcon:
             p.drawEllipse(QPointF(12, 9), 3.2, 3.2)
             p.drawRoundedRect(QRectF(7, 13.2, 10, 6.2), 3, 3)
 
+        elif name == "help":
+            p.setPen(_pen(c, 1.9))
+            p.setBrush(QColor("#EFF6FF"))
+            p.drawEllipse(QRectF(3.5, 3.5, 17, 17))
+            p.setPen(QColor("#1D4ED8"))
+            p.setFont(QFont("맑은 고딕", 11, QFont.Bold))
+            p.drawText(QRectF(3.5, 3.5, 17, 17), Qt.AlignCenter, "?")
+
     return _make_icon(draw, size=size, color=color)

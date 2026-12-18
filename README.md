@@ -2,9 +2,10 @@
 
 Windows 10 / 11용 독립형 화면 캡처 · 이미지 편집 · 오프라인 AI 스마트 누끼 · 영역 OCR 데스크톱 프로그램입니다.
 
-## 다운로드 (Windows 설치 파일)
-- 최신 설치 프로그램(**`CaptureStudio_Setup.exe`**)은 아래 GitHub Releases 페이지에서 바로 다운로드할 수 있습니다.
-  - 👉 [Capture Studio v1.0.0 다운로드 (CaptureStudio_Setup.exe)](https://github.com/Kimtaeyoun0917/capture-studio/releases/latest)
+## 다운로드 & 초보자 매뉴얼
+- 👉 **[CaptureStudio_Setup.exe 최신 버전 다운로드 (GitHub Releases)](https://github.com/Kimtaeyoun0917/capture-studio/releases/latest)**
+- 📖 **[초보자용 그림·표 중심 상세 사용 매뉴얼 보기 (MANUAL.md)](./MANUAL.md)**  
+  *(설치 후 프로그램 내 상단 **`매뉴얼 (F1)`** 버튼 및 트레이 메뉴에서도 언제든 바로 열 수 있습니다.)*
 - 별도의 Python이나 추가 프로그램 설치 없이 `CaptureStudio_Setup.exe` 실행만으로 바탕화면·시작 메뉴 바로가기 및 Windows 시작 시 트레이 상주 옵션까지 한 번에 설치됩니다.
 
 ---

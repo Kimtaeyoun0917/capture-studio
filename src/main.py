@@ -68,6 +68,7 @@ from PyQt5.QtWidgets import (
 from capture_overlay import FixedCaptureOverlay, FreeformCaptureOverlay, grab_virtual_desktop_native
 from hotkeys import GlobalHotkeyManager
 from icons import get_icon
+from manual_dialog import ManualDialog
 from result_editor import CaptureResultWindow
 from storage import CAPTURES_DIR, StorageService
 
@@ -612,6 +613,8 @@ class MainWindow(QMainWindow):
             QMenu::item:selected { background-color: #EFF6FF; color: #1D4ED8; }
             """
         )
+        menu.addAction("📖 초보자 매뉴얼 (사용법)", self.open_manual)
+        menu.addSeparator()
         menu.addAction("단축키 / 환경설정", self.open_settings)
         menu.addAction("자동 저장 폴더 변경...", self._choose_autosave_folder)
         menu.addAction("자동 저장 폴더 열기", self._open_autosave_folder)
@@ -634,6 +637,7 @@ class MainWindow(QMainWindow):
         tmenu.addAction("실행창 열기", self._show_launcher)
         tmenu.addAction("캡처목록 / 편집창 열기", self.open_result_window)
         tmenu.addAction("단축키 / 환경설정", self.open_settings)
+        tmenu.addAction("📖 초보자 매뉴얼", self.open_manual)
         tmenu.addSeparator()
         tmenu.addAction("완전 종료", self.quit_app)
         self.tray.setContextMenu(tmenu)
@@ -781,6 +785,10 @@ class MainWindow(QMainWindow):
         if self.editor is not None:
             self.editor.load_editor_prefs()
             self.editor.refresh_shortcut_labels()
+
+    def open_manual(self):
+        dlg = ManualDialog(self)
+        dlg.exec_()
 
     def open_settings(self):
         if self.editor is not None:
