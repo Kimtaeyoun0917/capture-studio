@@ -70,6 +70,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "effect_shape": "rect",
         "ui_scale": 100,
         "auto_responsive_toolbar": True,
+        "ai_upscale_preset": "FHD",
+        "ai_upscale_strength": "medium",
         "color_hotkeys": {
             "1": "#EF4444",
             "2": "#FFFF00",

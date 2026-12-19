@@ -41,6 +41,7 @@ from editor_window import (
 )
 from icons import get_icon
 from manual_dialog import ManualDialog
+from upscale_dialog import UpscaleDialog
 from ocr_ai import detect_faces_local, run_ocr
 from storage import CAPTURES_DIR, EXPORTS_DIR, StorageService
 
@@ -251,6 +252,8 @@ class CaptureResultWindow(QMainWindow):
         ai_menu.addSeparator()
         ai_menu.addAction("🔍 영역 OCR (드래그 글자 추출)", self._start_region_ocr_mode)
         ai_menu.addAction("👤 AI 얼굴 자동 모자이크", self.run_ai_face_mosaic)
+        ai_menu.addSeparator()
+        ai_menu.addAction("🖼️ AI 화질 개선 (HD ~ 4K 수준 선택)", self.run_ai_upscale)
         self.ai_btn.setMenu(ai_menu)
         self.ai_btn.setContextMenuPolicy(Qt.CustomContextMenu)
         self.ai_btn.customContextMenuRequested.connect(self._show_ai_hotkey_menu)
@@ -1124,7 +1127,8 @@ class CaptureResultWindow(QMainWindow):
         self._apply_toolbar_scale(force=True)
 
     def save_editor_prefs(self, show_toast: bool = False):
-        """Persist ALL current editor widths, opacities, colors, shape fill, effect shape, UI scale, and text styles."""
+        """Persist ALL current editor widths, opacities, colors, shape fill, effect shape, UI scale, AI upscale prefs, and text styles."""
+        prev_ep = self.storage.settings.get("editor_prefs", {})
         self.storage.settings["editor_prefs"] = {
             "color": self.canvas.color.name(),
             "highlighter_color": self.canvas.highlighter_color.name(),
@@ -1140,6 +1144,8 @@ class CaptureResultWindow(QMainWindow):
             "effect_shape": self.canvas.effect_shape,
             "ui_scale": self._ui_scale_pct,
             "auto_responsive_toolbar": self._auto_responsive_toolbar,
+            "ai_upscale_preset": prev_ep.get("ai_upscale_preset", "FHD"),
+            "ai_upscale_strength": prev_ep.get("ai_upscale_strength", "medium"),
             "color_hotkeys": dict(self.canvas.color_hotkeys),
             "fill_color_hotkeys": dict(self.canvas.fill_color_hotkeys),
             "last_text_color": self.canvas.last_text_color.name(),
@@ -1356,6 +1362,29 @@ class CaptureResultWindow(QMainWindow):
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
+
+    def run_ai_upscale(self):
+        self.canvas.close_inline_editor(commit=True)
+        flat = render_composite(self.canvas.base_image, self.canvas.items)
+        ep = self.storage.settings.get("editor_prefs", {})
+        dlg = UpscaleDialog(flat, ep.get("ai_upscale_preset", "FHD"), ep.get("ai_upscale_strength", "medium"), self)
+        if dlg.exec_() != QDialog.Accepted or dlg.result_image is None:
+            return
+        preset, strength = dlg.selected()
+        self.storage.settings.setdefault("editor_prefs", {})["ai_upscale_preset"] = preset
+        self.storage.settings["editor_prefs"]["ai_upscale_strength"] = strength
+        self.canvas.push_undo()
+        self.canvas.base_image = dlg.result_image
+        self.canvas._pre_snuggi_image = dlg.result_image.copy()
+        self.canvas._ai_prob_cache = None
+        self.canvas.items.clear()
+        self.canvas.selected_idx = None
+        self.canvas._update_widget_size()
+        self.fit_to_window()
+        self.canvas.update()
+        self._on_canvas_changed()
+        self.save_editor_prefs(show_toast=False)
+        self._show_toast(f"✨ AI 화질 개선 완료: {dlg.result_image.width()}×{dlg.result_image.height()} (Ctrl+Z로 되돌리기)")
 
     def run_ai_face_mosaic(self):
         self.canvas.close_inline_editor(commit=True)

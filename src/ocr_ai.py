@@ -698,3 +698,133 @@ def invert_cutout_against_original(current_qimage: QImage, orig_qimage: QImage) 
         return True, _rgba_array_to_qimage(out_arr), "누끼 선택이 반전되었습니다 (배경 ↔ 객체 뒤집기 완료)"
     except Exception as e:
         return False, current_qimage, f"누끼 반전 오류: {e}"
+
+
+# ---------------------------------------------------------------------------
+# AI image quality enhancement (Real-ESRGAN general x4v3, 100% offline)
+# ---------------------------------------------------------------------------
+UPSCALE_PRESETS = {
+    "HD": ("HD 급 (720p · 긴 변 1280px)", 1280),
+    "FHD": ("FHD 급 (1080p · 긴 변 1920px · 추천)", 1920),
+    "QHD": ("QHD / 2K 급 (1440p · 긴 변 2560px)", 2560),
+    "4K": ("4K UHD 급 (2160p · 긴 변 3840px · 최고화질)", 3840),
+    "ORIG": ("원본 크기 유지 (해상도 고정 · 선명도만 AI 복원)", 0),
+}
+UPSCALE_STRENGTHS = {
+    "low": ("약하게 (자연스러운 피부·사진 보정)", 0.58),
+    "medium": ("보통 (화면 캡처·사진 균형 · 추천)", 0.85),
+    "high": ("강하게 (글자·경계선 최대 선명화)", 1.00),
+}
+_ESRGAN_NET: Any = None
+_ESRGAN_TRIED: bool = False
+
+
+def _get_esrgan_net():
+    global _ESRGAN_NET, _ESRGAN_TRIED
+    if _ESRGAN_NET is not None:
+        return _ESRGAN_NET
+    if _ESRGAN_TRIED:
+        return None
+    _ESRGAN_TRIED = True
+    try:
+        import cv2
+
+        bases = []
+        if hasattr(sys, "_MEIPASS"):
+            bases.append(getattr(sys, "_MEIPASS"))
+        bases.append(os.path.dirname(os.path.abspath(__file__)))
+        for b in bases:
+            cand = os.path.join(b, "models", "realesr-general-x4v3.onnx")
+            if os.path.isfile(cand):
+                _ESRGAN_NET = cv2.dnn.readNetFromONNX(cand)
+                break
+    except Exception:
+        _ESRGAN_NET = None
+    return _ESRGAN_NET
+
+
+def compute_upscale_size(w: int, h: int, preset: str) -> Tuple[int, int]:
+    if preset == "ORIG":
+        return w, h
+    target = UPSCALE_PRESETS.get(preset, UPSCALE_PRESETS["FHD"])[1]
+    if target <= 0:
+        return w, h
+    scale = max(1.0, target / float(max(1, max(w, h))))
+    return max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+
+
+def _esrgan_x4_tiled(bgr, net, progress=None, tile: int = 160, pad: int = 12):
+    import cv2
+    import numpy as np
+
+    h, w = bgr.shape[:2]
+    out = np.zeros((h * 4, w * 4, 3), dtype=np.float32)
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+    xs = list(range(0, w, tile))
+    ys = list(range(0, h, tile))
+    total = len(xs) * len(ys)
+    done = 0
+    for y0 in ys:
+        for x0 in xs:
+            x1, y1 = min(w, x0 + tile), min(h, y0 + tile)
+            px0, py0 = max(0, x0 - pad), max(0, y0 - pad)
+            px1, py1 = min(w, x1 + pad), min(h, y1 + pad)
+            blob = rgb[py0:py1, px0:px1].transpose(2, 0, 1)[None, ...].copy()
+            net.setInput(blob)
+            res = net.forward()[0].transpose(1, 2, 0)
+            cx0, cy0 = (x0 - px0) * 4, (y0 - py0) * 4
+            out[y0 * 4 : y1 * 4, x0 * 4 : x1 * 4] = res[cy0 : cy0 + (y1 - y0) * 4, cx0 : cx0 + (x1 - x0) * 4]
+            done += 1
+            if progress is not None:
+                if progress(done, total) is False:
+                    return None
+    return cv2.cvtColor((np.clip(out, 0.0, 1.0) * 255.0).astype(np.uint8), cv2.COLOR_RGB2BGR)
+
+
+def ai_enhance_image(qimage: QImage, preset: str = "FHD", strength: str = "medium", progress=None) -> Tuple[bool, QImage, str]:
+    """HD~4K AI quality enhancement. Output long side = preset target (never smaller than the original)."""
+    try:
+        import cv2
+        import numpy as np
+
+        net = _get_esrgan_net()
+        if net is None:
+            return False, qimage, "AI 화질 개선 모델을 찾을 수 없습니다."
+        arr, w, h = _qimage_to_rgba_array(qimage)
+        ow, oh = compute_upscale_size(w, h, preset)
+        mix = UPSCALE_STRENGTHS.get(strength, UPSCALE_STRENGTHS["medium"])[1]
+        bgr = cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR)
+        alpha = arr[:, :, 3]
+
+        # Preserve 100% of original capture pixels up to 960px long side; cap larger inputs to 960px so x4 = 3840px (4K) fast on CPU
+        long_side = max(w, h)
+        max_in_long = 960
+        if long_side > max_in_long:
+            in_scale = max_in_long / float(long_side)
+            src = cv2.resize(bgr, (max(8, int(round(w * in_scale))), max(8, int(round(h * in_scale)))), interpolation=cv2.INTER_AREA)
+        else:
+            src = bgr
+
+        ai = _esrgan_x4_tiled(src, net, progress=progress)
+        if ai is None:
+            return False, qimage, "사용자가 취소했습니다."
+        # If tiny capture (< 480px) is upscaled to 4K (3840px, > 4x), run a quick 2nd AI pass capped at 960px for crisp 4K edges
+        if max(ow, oh) > max(ai.shape[1], ai.shape[0]) * 1.35:
+            mid_scale = min(1.0, 960.0 / float(max(ai.shape[1], ai.shape[0])))
+            mid = cv2.resize(ai, (max(8, int(round(ai.shape[1] * mid_scale))), max(8, int(round(ai.shape[0] * mid_scale)))), interpolation=cv2.INTER_AREA) if mid_scale < 1.0 else ai
+            ai2 = _esrgan_x4_tiled(mid, net, progress=None)
+            if ai2 is not None:
+                ai = ai2
+        ai = cv2.resize(ai, (ow, oh), interpolation=cv2.INTER_AREA if ai.shape[1] > ow else cv2.INTER_LANCZOS4)
+        base = cv2.resize(bgr, (ow, oh), interpolation=cv2.INTER_LANCZOS4)
+        out = cv2.addWeighted(ai, mix, base, 1.0 - mix, 0)
+        if mix >= 0.99:
+            blur = cv2.GaussianBlur(out, (0, 0), 1.2)
+            out = cv2.addWeighted(out, 1.25, blur, -0.25, 0)
+        a_up = cv2.resize(alpha, (ow, oh), interpolation=cv2.INTER_LANCZOS4)
+        rgba = cv2.cvtColor(out, cv2.COLOR_BGR2RGBA)
+        rgba[:, :, 3] = a_up
+        res = _rgba_array_to_qimage(np.ascontiguousarray(rgba))
+        return True, res, f"AI 화질 개선 완료: {w}×{h} → {ow}×{oh}"
+    except Exception as e:
+        return False, qimage, f"AI 화질 개선 오류: {e}"
