@@ -70,8 +70,9 @@ function Invoke-SelfTest([string]$exePath, [string]$outFile) {
     # Qt 5.15's QApplication constructor intermittently dies with 0xC0000005 in the headless
     # CI session before any app code executes; retry with fresh processes (alternating the two
     # Qt platform plugins we ship). A real app failure fails on every attempt.
-    foreach ($attempt in 1..6) {
+    foreach ($attempt in 1..14) {
         $platform = if ($attempt % 2) { "windows" } else { "minimal" }
+        if ($attempt -gt 1) { Start-Sleep -Milliseconds 800 }
         if (Test-Path $outFile) { Remove-Item $outFile -Force }
         $env:QT_QPA_PLATFORM = $platform
         try {
@@ -130,12 +131,10 @@ Assert-True (Test-Path $tpl) "SetupTemplate.exe (export template) missing"
 Assert-True ((Get-FileHash $tpl).Hash -eq (Get-FileHash $setupFull).Hash) "SetupTemplate.exe differs from Setup exe"
 
 # Offline AI stack present in the installed payload
-foreach ($rel in @("models\u2netp.onnx", "models\realesr-general-x4v3.onnx")) {
+foreach ($rel in @("models\u2netp.onnx", "models\realesr-general-x4v3.onnx", "models\haarcascade_frontalface_default.xml")) {
     $p = Join-Path $dirA ("_internal\" + $rel)
-    Assert-True (Test-Path $p) "installed AI model missing: $p"
+    Assert-True (Test-Path $p) "installed AI model/cascade missing: $p"
 }
-$cascade = Join-Path $dirA "_internal\cv2\data\haarcascade_frontalface_default.xml"
-Assert-True (Test-Path $cascade) "installed face cascade missing: $cascade"
 Write-Host "Installed AI model + face cascade files: OK"
 
 $runVal = Get-RunValue

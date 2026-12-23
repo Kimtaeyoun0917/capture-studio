@@ -26,28 +26,14 @@ MODELS = os.path.join(SRC, "models")
 ICON = os.path.join(ROOT, "installer", "capture_studio.ico")
 ONEFILE = os.environ.get("CS_ONEFILE") == "1"
 
-# --- bundled AI models (must never be dropped) ---
+# --- bundled AI models + face cascade (must never be dropped) ---
 MODEL_DATAS = []
-for _name in ("u2netp.onnx", "realesr-general-x4v3.onnx"):
+for _name in ("u2netp.onnx", "realesr-general-x4v3.onnx", "haarcascade_frontalface_default.xml"):
     _p = os.path.join(MODELS, _name)
     if not os.path.isfile(_p):
-        raise SystemExit(f"[capture-studio] missing AI model: {_p}")
+        raise SystemExit(f"[capture-studio] missing AI model/cascade: {_p}")
     MODEL_DATAS.append((_p, "models"))
-
-# --- OpenCV Haar cascade for local face mosaic (ship explicitly so pruning cannot remove it) ---
 CASCADE_DATAS = []
-try:
-    import importlib.util as _ilu
-
-    _cv2_spec = _ilu.find_spec("cv2")
-    if _cv2_spec and _cv2_spec.submodule_search_locations:
-        for _cv2_dir in list(_cv2_spec.submodule_search_locations):
-            _cand = os.path.join(_cv2_dir, "data", "haarcascade_frontalface_default.xml")
-            if os.path.isfile(_cand):
-                CASCADE_DATAS.append((_cand, os.path.join("cv2", "data")))
-                break
-except Exception as _e:  # pragma: no cover
-    print("[capture-studio] cascade lookup skipped: %r" % (_e,))
 
 # --- unused PyQt5 modules (app imports only QtCore, QtGui, QtWidgets) ---
 QT_EXCLUDES = [
@@ -125,7 +111,6 @@ KEEP_QT_PLUGINS = {
 }
 # Only this Haar cascade is used (detect_faces_local); other cv2/data XMLs are dropped.
 KEEP_CV2_DATA = {"haarcascade_frontalface_default.xml"}
-
 # PyQt5 5.15 wheels bundle an old Visual C++ runtime (14.26, VS2019) under PyQt5/Qt5/bin.
 # Loading that old msvcp140.dll first mixes it with the newer vcruntime140.dll/python311.dll
 # and causes intermittent 0xC0000005 access violations on startup. Drop the PyQt5 copies and

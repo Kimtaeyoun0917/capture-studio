@@ -35,6 +35,28 @@ def _get_u2netp_model_path() -> Optional[str]:
     return None
 
 
+def find_face_cascade_path() -> Optional[str]:
+    """Locate haarcascade_frontalface_default.xml: bundled models folder first (OpenCV 5 wheels no longer ship cv2/data),
+    then the classic cv2.data.haarcascades location for older OpenCV 4 installs."""
+    bases = []
+    if hasattr(sys, "_MEIPASS"):
+        bases.append(getattr(sys, "_MEIPASS"))
+    bases.append(os.path.dirname(os.path.abspath(__file__)))
+    for b in bases:
+        cand = os.path.join(b, "models", "haarcascade_frontalface_default.xml")
+        if os.path.isfile(cand):
+            return cand
+    try:
+        import cv2
+
+        cand = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+        if os.path.isfile(cand):
+            return cand
+    except Exception:
+        pass
+    return None
+
+
 def _get_u2netp_net():
     """Lazy-load bundled u2netp.onnx (~4.5MB) on CPU via OpenCV DNN (100% offline)."""
     global _U2NETP_NET, _U2NETP_TRIED
@@ -213,8 +235,8 @@ def detect_faces_local(qimage_path: str) -> List[Tuple[int, int, int, int]]:
         if img is None:
             return []
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
-        if not os.path.exists(cascade_path):
+        cascade_path = find_face_cascade_path()
+        if not cascade_path:
             return []
         face_cascade = cv2.CascadeClassifier(cascade_path)
         faces = face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(24, 24))

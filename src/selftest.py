@@ -260,8 +260,8 @@ def run_self_test(main_mod, out_path=None) -> int:
         checks.append(f"ai_upscale_esrgan:{up_elapsed:.1f}s")
 
         _progress(out_path, "ai_face_test")
-        cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
-        assert os.path.isfile(cascade_path), "haarcascade_frontalface_default.xml missing from cv2 bundle"
+        cascade_path = ocr_ai.find_face_cascade_path()
+        assert cascade_path and os.path.isfile(cascade_path), "haarcascade_frontalface_default.xml missing from the frozen build"
         cascade = cv2.CascadeClassifier(cascade_path)
         assert not cascade.empty(), "face cascade failed to load"
         faces = ocr_ai.detect_faces_local(ai_png)

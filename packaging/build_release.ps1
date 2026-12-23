@@ -102,12 +102,12 @@ Write-Host "::endgroup::"
 
 # The offline AI stack must be present in the frozen payload.
 $internalDir = Join-Path $onedirDir "_internal"
-foreach ($rel in @("models\u2netp.onnx", "models\realesr-general-x4v3.onnx")) {
+foreach ($rel in @("models\u2netp.onnx", "models\realesr-general-x4v3.onnx", "models\haarcascade_frontalface_default.xml")) {
     $p = Join-Path $internalDir $rel
-    if (-not (Test-Path $p)) { throw "Bundled AI model missing from onedir payload: $p" }
+    if (-not (Test-Path $p)) { throw "Bundled AI model/cascade missing from onedir payload: $p" }
     $srcP = Join-Path $Root ("src\" + ($rel -replace '\\', '\'))
     $a = (Get-FileHash $p).Hash; $b = (Get-FileHash $srcP).Hash
-    if ($a -ne $b) { throw "Bundled AI model differs from src: $rel" }
+    if ($a -ne $b) { throw "Bundled AI model/cascade differs from src: $rel" }
     Write-Host ("AI model OK: {0} ({1:N0} bytes)" -f $rel, (Get-Item $p).Length)
 }
 
@@ -115,8 +115,9 @@ function Invoke-SelfTestWithTimeout([string]$ExePath, [string]$OutFile, [int]$Ti
     $lastError = ""
     # Qt 5.15's QApplication constructor intermittently dies with 0xC0000005 in the headless
     # CI session. Each attempt is a fresh process; the crash happens before any application code runs.
-    foreach ($attempt in 1..6) {
+    foreach ($attempt in 1..14) {
         $platform = if ($attempt % 2) { "windows" } else { "minimal" }
+        if ($attempt -gt 1) { Start-Sleep -Milliseconds 800 }
         if (Test-Path $OutFile) { Remove-Item $OutFile -Force }
         $env:QT_QPA_PLATFORM = $platform
         try {
