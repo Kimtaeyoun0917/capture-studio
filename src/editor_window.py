@@ -6,6 +6,7 @@ from typing import List, Optional, Tuple
 
 from PyQt5.QtCore import Qt, QEvent, QPoint, QPointF, QRect, QRectF, QTimer
 from PyQt5.QtGui import (
+    QBrush,
     QColor,
     QFont,
     QFontMetrics,
@@ -16,6 +17,7 @@ from PyQt5.QtGui import (
     QPainterPath,
     QPainterPathStroker,
     QPen,
+    QPixmap,
     QPolygonF,
 )
 from PyQt5.QtWidgets import (
@@ -42,16 +44,8 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from ocr_ai import (
-    apply_alpha_mask_to_image,
-    compute_smart_object_mask,
-    detect_faces_local,
-    invert_cutout_against_original,
-    remove_background_freeform_polygon,
-    remove_background_snuggi,
-    remove_color_background,
-    run_ocr,
-)
+# ocr_ai (OpenCV + NumPy + ONNX models) is imported lazily inside the AI/OCR functions
+# so the editor window opens fast and idle memory stays low until an AI feature is used.
 
 
 def contrast_text_color(c: QColor) -> str:
@@ -998,11 +992,16 @@ class EditorCanvas(QWidget):
     ):
         super().__init__(parent)
         self.base_image = image.convertToFormat(QImage.Format_ARGB32)
-        self._pre_snuggi_image: Optional[QImage] = self.base_image.copy()
+        # QImage is implicitly shared and copy-on-write, so the pre-cutout backup can share the same buffer instead of duplicating a full screenshot.
+        self._pre_snuggi_image: Optional[QImage] = self.base_image
         self._ai_prob_cache = None
         self.items: List[EditorItem] = []
         self.undo_stack: List[Tuple[QImage, List[EditorItem]]] = []
         self.redo_stack: List[Tuple[QImage, List[EditorItem]]] = []
+        # Rendering caches: reused until the base image or effect items change (cuts idle CPU during repaint).
+        self._effect_cache: Optional[QImage] = None
+        self._effect_cache_sig = None
+        self._checker_brush: Optional[QBrush] = None
         self.on_change = on_change
         self.on_ocr_region = on_ocr_region
         self.on_zoom_wheel = on_zoom_wheel
@@ -1083,16 +1082,31 @@ class EditorCanvas(QWidget):
         self.update()
         self.on_change()
 
+    def release_render_cache(self):
+        """Drop cached pixel-effect image (keeps base image and undo history)."""
+        self._effect_cache = None
+        self._effect_cache_sig = None
+
+    def release_ai_buffers(self):
+        """Free large AI working buffers (probability cache / live mask / preview overlay) that can be recomputed on demand."""
+        self._ai_prob_cache = None
+        self.smart_mask = None
+        self.smart_preview_overlay = None
+        self.smart_contours = []
+        self._active_smart_stroke = None
+
     def push_undo(self):
         snap_items = [it.clone() for it in self.items]
-        self.undo_stack.append((self.base_image.copy(), snap_items))
+        # QImage is implicitly shared and copy-on-write: keep a reference instead of a full deep copy per undo step
+        # (large RAM saving on 4K screenshots - any in-place paint detaches automatically).
+        self.undo_stack.append((self.base_image, snap_items))
         self.redo_stack.clear()
 
     def undo(self):
         self.close_inline_editor(commit=False)
         if not self.undo_stack:
             return
-        self.redo_stack.append((self.base_image.copy(), [it.clone() for it in self.items]))
+        self.redo_stack.append((self.base_image, [it.clone() for it in self.items]))
         img, items = self.undo_stack.pop()
         self.base_image = img
         self.items = items
@@ -1105,7 +1119,7 @@ class EditorCanvas(QWidget):
         self.close_inline_editor(commit=False)
         if not self.redo_stack:
             return
-        self.undo_stack.append((self.base_image.copy(), [it.clone() for it in self.items]))
+        self.undo_stack.append((self.base_image, [it.clone() for it in self.items]))
         img, items = self.redo_stack.pop()
         self.base_image = img
         self.items = items
@@ -1329,7 +1343,8 @@ class EditorCanvas(QWidget):
         self.push_undo()
         flattened = render_composite(self.base_image, self.items)
         self.base_image = flattened.copy(r)
-        self._pre_snuggi_image = self.base_image.copy()
+        self._pre_snuggi_image = self.base_image
+        self.release_render_cache()
         self._ai_prob_cache = None
         self.clear_smart_selection()
         self.items.clear()
@@ -1376,6 +1391,8 @@ class EditorCanvas(QWidget):
             self.smart_preview_overlay = None
 
     def _recompute_smart_mask(self):
+        from ocr_ai import compute_smart_object_mask
+
         self._ensure_pre_snuggi_backup()
         src = self._pre_snuggi_image if (self._pre_snuggi_image is not None and self._pre_snuggi_image.size() == self.base_image.size()) else self.base_image
         pos_pts = [[(pt.x(), pt.y()) for pt in st] for st in self.smart_pos_strokes]
@@ -1411,6 +1428,8 @@ class EditorCanvas(QWidget):
         return self.invert_current_cutout()
 
     def apply_smart_mask(self, invert: Optional[bool] = None) -> Tuple[bool, str]:
+        from ocr_ai import apply_alpha_mask_to_image
+
         if self.smart_mask is None:
             return False, "먼저 인물이나 물건을 클릭해서 테두리를 인식해 주세요."
         self.close_inline_editor(commit=True)
@@ -1430,6 +1449,8 @@ class EditorCanvas(QWidget):
 
     def invert_current_cutout(self) -> Tuple[bool, str]:
         """Flip transparent <-> opaque against original image so background comes back alive!"""
+        from ocr_ai import invert_cutout_against_original
+
         self.close_inline_editor(commit=True)
         if self._pre_snuggi_image is None:
             return False, "원본 배경 이미지가 없습니다."
@@ -1449,7 +1470,9 @@ class EditorCanvas(QWidget):
         if self._pre_snuggi_image is None:
             return False, "복원할 원본 배경이 없습니다."
         self.push_undo()
-        self.base_image = self._pre_snuggi_image.copy()
+        # Shared reference is safe: the next in-place brush stroke detaches via QImage copy-on-write.
+        self.base_image = self._pre_snuggi_image
+        self.release_render_cache()
         self.clear_smart_selection()
         self.update()
         self.on_change()
@@ -1460,9 +1483,11 @@ class EditorCanvas(QWidget):
 
     def _ensure_pre_snuggi_backup(self):
         if self._pre_snuggi_image is None or self._pre_snuggi_image.size() != self.base_image.size():
-            self._pre_snuggi_image = self.base_image.copy()
+            self._pre_snuggi_image = self.base_image
 
     def run_snuggi(self, roi: Optional[QRect] = None, keep_largest_only: bool = False) -> Tuple[bool, str]:
+        from ocr_ai import remove_background_snuggi
+
         self.close_inline_editor(commit=True)
         self._ensure_pre_snuggi_backup()
         ok, cut_img, msg = remove_background_snuggi(self.base_image, roi=roi, keep_largest_only=keep_largest_only)
@@ -1477,6 +1502,8 @@ class EditorCanvas(QWidget):
         return ok, msg
 
     def run_freeform_snuggi(self, points: List[QPointF]) -> Tuple[bool, str]:
+        from ocr_ai import remove_background_freeform_polygon
+
         self.close_inline_editor(commit=True)
         self._ensure_pre_snuggi_backup()
         pts = [(pt.x(), pt.y()) for pt in points]
@@ -1492,6 +1519,8 @@ class EditorCanvas(QWidget):
         return ok, msg
 
     def run_magic_bg(self, pt: QPointF) -> Tuple[bool, str]:
+        from ocr_ai import remove_color_background
+
         self.close_inline_editor(commit=True)
         self._ensure_pre_snuggi_backup()
         ok, cut_img, msg = remove_color_background(self.base_image, int(pt.x()), int(pt.y()), tolerance=32)
@@ -1908,27 +1937,60 @@ class EditorCanvas(QWidget):
 
         tile = 16
         w, h = self.base_image.width(), self.base_image.height()
-        p.fillRect(0, 0, w, h, QColor("#FFFFFF"))
-        gray = QColor("#E2E8F0")
-        for y in range(0, h, tile):
-            for x in range(0, w, tile):
-                if ((x // tile) + (y // tile)) % 2 == 1:
-                    p.fillRect(x, y, min(tile, w - x), min(tile, h - y), gray)
+        if self._checker_brush is None:
+            # Build one 32x32 checkerboard tile and fill once (replaces tens of thousands of fillRect calls per repaint on 4K images).
+            tile_pm = QPixmap(tile * 2, tile * 2)
+            tile_pm.fill(QColor("#FFFFFF"))
+            tp = QPainter(tile_pm)
+            gray_c = QColor("#E2E8F0")
+            tp.fillRect(tile, 0, tile, tile, gray_c)
+            tp.fillRect(0, tile, tile, tile, gray_c)
+            tp.end()
+            self._checker_brush = QBrush(tile_pm)
+        p.fillRect(0, 0, w, h, self._checker_brush)
 
         all_items = list(self.items)
         if self.active_item is not None:
             all_items.append(self.active_item)
 
-        # Apply pixel-level effects (mosaic/blur) to a copy of base_image, then draw vector items directly at native screen resolution!
-        bg = self.base_image.copy()
+        # Pixel-level effects (mosaic/blur) are cached while their items and base image are unchanged;
+        # vector-only changes and idle repaints reuse the cache instead of re-running masking/blur.
+        effect_items = []
         for idx, it in enumerate(all_items):
             if self.editing_text_idx is not None and idx == self.editing_text_idx:
                 continue
-            if it.kind == "mosaic":
-                bg = apply_mosaic(bg, it.rect.normalized().toRect(), it.strength, shape=it.shape)
-            elif it.kind == "blur":
-                bg = apply_blur(bg, it.rect.normalized().toRect(), it.strength, shape=it.shape)
-        p.drawImage(0, 0, bg)
+            if it.kind in ("mosaic", "blur"):
+                effect_items.append(it)
+        if not effect_items:
+            p.drawImage(0, 0, self.base_image)
+        else:
+            sig = (
+                self.base_image.cacheKey(),
+                tuple(
+                    (
+                        it.kind,
+                        round(it.rect.x(), 2),
+                        round(it.rect.y(), 2),
+                        round(it.rect.width(), 2),
+                        round(it.rect.height(), 2),
+                        it.strength,
+                        it.shape,
+                    )
+                    for it in effect_items
+                ),
+            )
+            if self._effect_cache is not None and self._effect_cache_sig == sig:
+                bg = self._effect_cache
+            else:
+                bg = self.base_image.copy()
+                for it in effect_items:
+                    if it.kind == "mosaic":
+                        bg = apply_mosaic(bg, it.rect.normalized().toRect(), it.strength, shape=it.shape)
+                    else:
+                        bg = apply_blur(bg, it.rect.normalized().toRect(), it.strength, shape=it.shape)
+                self._effect_cache = bg
+                self._effect_cache_sig = sig
+            p.drawImage(0, 0, bg)
 
         for idx, it in enumerate(all_items):
             if self.editing_text_idx is not None and idx == self.editing_text_idx:
@@ -2464,6 +2526,8 @@ class EditorWindow(QMainWindow):
 
     def run_ocr_on_region(self, rect: QRect):
         """Extract text ONLY from the dragged rectangle region."""
+        from ocr_ai import run_ocr
+
         self.ocr_edit.setPlainText("선택한 영역에서 글자를 인식하는 중...")
         QApplication.processEvents()
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
@@ -2578,6 +2642,8 @@ class EditorWindow(QMainWindow):
                 f.write(self.ocr_edit.toPlainText())
 
     def run_ai_face_mosaic(self):
+        from ocr_ai import detect_faces_local
+
         self.canvas.close_inline_editor(commit=True)
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
             tmp_path = tf.name

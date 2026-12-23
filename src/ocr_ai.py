@@ -9,6 +9,18 @@ from PyQt5.QtGui import QImage
 CREATE_NO_WINDOW = 0x08000000
 _U2NETP_NET: Any = None
 _U2NETP_TRIED: bool = False
+_ESRGAN_NET: Any = None
+_ESRGAN_TRIED: bool = False
+
+
+def release_ai_models() -> None:
+    """Drop cached OpenCV DNN sessions (u2netp saliency + Real-ESRGAN) so their native memory is not held
+    while the app idles in the tray. They are re-loaded transparently on the next AI action."""
+    global _U2NETP_NET, _U2NETP_TRIED, _ESRGAN_NET, _ESRGAN_TRIED
+    _U2NETP_NET = None
+    _U2NETP_TRIED = False
+    _ESRGAN_NET = None
+    _ESRGAN_TRIED = False
 
 
 def _get_u2netp_model_path() -> Optional[str]:
@@ -715,8 +727,6 @@ UPSCALE_STRENGTHS = {
     "medium": ("보통 (화면 캡처·사진 균형 · 추천)", 0.85),
     "high": ("강하게 (글자·경계선 최대 선명화)", 1.00),
 }
-_ESRGAN_NET: Any = None
-_ESRGAN_TRIED: bool = False
 
 
 def _get_esrgan_net():
