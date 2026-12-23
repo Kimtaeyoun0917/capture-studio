@@ -1,0 +1,32 @@
+name: Capture Studio — EXE 빌드 및 릴리스
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+permissions:
+  contents: write
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build, verify and release (optimized v1.1.0, full AI stack)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./packaging/build_release.ps1 -Version "1.1.0"
+      - name: Upload build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CaptureStudio-Windows
+          path: |
+            release/CaptureStudio_Setup.exe
+            release/CaptureStudio.exe
+          if-no-files-found: warn
